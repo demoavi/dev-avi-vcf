@@ -53,12 +53,26 @@ while [[ "$(curl -u admin:${generic_password} -k -s https://${ip_nsx_vip}/api/v1
 done
 log_notify "NSX Manager ready at https://${ip_nsx_vip}"
 
+# a second run (--from nsx-bootstrap after a failure further down) must not create again what exists:
+# NSX answers 400 "Cannot create an object with path=... as it already exists" to a policy PUT without
+# _revision and to a duplicate POST, so these three creations check first (200 = exists)
+nsx_object_exists() {
+  create_nsx_api_session
+  [[ "$(curl -k -s -o /dev/null -w '%{http_code}' -b /tmp/nsx_cookies.txt \
+    -H "$(grep -i X-XSRF-TOKEN /tmp/nsx_headers.txt | tr -d '\r\n')" "https://${ip_nsx_vip}/$1")" == "200" ]]
+}
+
 #
 # uplink profile for edge
 #
 while read -r item
 do
-  nsx_set_object "policy/api/v1/infra/host-switch-profiles/$(echo ${item} | jq -c -r '.display_name')" PUT "${item}"
+  up_name=$(echo ${item} | jq -c -r '.display_name')
+  if nsx_object_exists "policy/api/v1/infra/host-switch-profiles/${up_name}"; then
+    log_only "uplink profile ${up_name} already exists, skipped"
+  else
+    nsx_set_object "policy/api/v1/infra/host-switch-profiles/${up_name}" PUT "${item}"
+  fi
 done < <(echo ${nsx_config_uplink_profiles} | jq -c -r '.[]')
 
 #
@@ -66,7 +80,12 @@ done < <(echo ${nsx_config_uplink_profiles} | jq -c -r '.[]')
 #
 while read -r zone
 do
-  nsx_set_object "api/v1/transport-zones" POST "${zone}"
+  nsx_get_object "api/v1/transport-zones"
+  if echo ${response_body} | jq -e --arg n "$(echo ${zone} | jq -c -r '.display_name')" '.results[] | select(.display_name == $n)' > /dev/null; then
+    log_only "transport zone $(echo ${zone} | jq -c -r '.display_name') already exists, skipped"
+  else
+    nsx_set_object "api/v1/transport-zones" POST "${zone}"
+  fi
 done < <(echo ${nsx_config_transport_zones} | jq -c -r '.[]')
 
 #
@@ -79,17 +98,25 @@ do
   seg_data=$(jq -n --arg n "${seg_name}" --arg d "$(echo ${item} | jq -c -r '.description')" \
     --argjson v "$(echo ${item} | jq -c -r '.vlan_ids')" --arg tzp "${tz_path}" \
     '{display_name: $n, description: $d, vlan_ids: $v, transport_zone_path: $tzp}')
-  nsx_set_object "policy/api/v1/infra/segments/${seg_name}" PUT "${seg_data}"
+  if nsx_object_exists "policy/api/v1/infra/segments/${seg_name}"; then
+    log_only "segment ${seg_name} already exists, skipped"
+  else
+    nsx_set_object "policy/api/v1/infra/segments/${seg_name}" PUT "${seg_data}"
+  fi
 done < <(echo ${nsx_config_segments} | jq -c -r '.[]')
 
 #
 # update host transport node profile with the VLAN transport zone
 #
 nsx_get_object "policy/api/v1/infra/host-transport-node-profiles"
-htnp_data=$(echo ${response_body} | jq -c -r .results[0])
+# NSX 9.1.2 also has a vDefend profile (default-tnp-vdefend) next to the one with the host switches:
+# take the first profile that has a host switch (else the first one), and make sure host_switch_spec
+# carries its type id (9.1.2 refuses the PUT without resource_type, HTTP 400 error 220)
+htnp_data=$(echo ${response_body} | jq -c -r '[.results[] | select((.host_switch_spec.host_switches // []) | length > 0)][0] // .results[0]')
+htnp_data=$(echo ${htnp_data} | jq -c '.host_switch_spec.resource_type //= "StandardHostSwitchSpec"')
 tz_id=$(nsx_retrieve_object_id "policy/api/v1/infra/sites/default/enforcement-points/default/transport-zones" "$(echo ${nsx_config_transport_zones} | jq -c -r .[0].display_name)")
 htnp_data=$(echo ${htnp_data} | jq --arg p "/infra/sites/default/enforcement-points/default/transport-zones/${tz_id}" \
-  '.host_switch_spec.host_switches[0].transport_zone_endpoints += [{"transport_zone_id": $p, "transport_zone_profile_ids": []}]')
+  '.host_switch_spec.host_switches[0].transport_zone_endpoints |= (if any(.[]?; .transport_zone_id == $p) then . else (. // []) + [{"transport_zone_id": $p, "transport_zone_profile_ids": []}] end)')
 nsx_set_object "policy/api/v1/infra/host-transport-node-profiles/$(echo ${htnp_data} | jq -c -r '.id')" PUT "$(echo ${htnp_data} | jq -c -r .)"
 
 #

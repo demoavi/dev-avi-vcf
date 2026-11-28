@@ -1021,7 +1021,9 @@ print(json.dumps(body))
 # several other fixes in this project (Avi controller discovery, VCF
 # instance refresh, region network-stack checks) - safe to retry since
 # nothing here is destructive, just re-POSTing the same enable request.
-ENABLE_RETRY=6
+# 40 x 15 s = 10 minutes: on VCF 9.1.2 the first enable of a freshly registered Harbor answered HTTP 500 "package.data.packaging.carvel.dev
+# ... not found" for longer than the previous 6 x 15 s (the same race as above, the Supervisor needs minutes to see the new package)
+ENABLE_RETRY=40
 for enable_attempt in $(seq 1 ${ENABLE_RETRY}); do
     HTTP_CODE=$(curl -sk -o /tmp/cluster_svc_enable_response.json -w "%{http_code}" \
         -X POST "${VC_HOST}/api/vcenter/namespace-management/clusters/${CLUSTER_ID}/supervisor-services" \
@@ -1302,7 +1304,11 @@ for placeholder, env_var in [
 open('${rendered_values_file}', 'w').write(text)
 "
 
-      /home/ubuntu/supervisor/enable_supervisor_service.sh "${service_file}" "${rendered_values_file}"
+      if ! /home/ubuntu/supervisor/enable_supervisor_service.sh "${service_file}" "${rendered_values_file}"; then
+        # nothing after this stops the build, but without Harbor the per-org Harbor users are skipped and the VKS clusters are created WITHOUT
+        # the Harbor CA (vcfa_tenant_bootstrap.sh), which cannot be fixed later without rolling the cluster nodes: say so loudly
+        log_notify "ERROR: Harbor could not be enabled on the Supervisor (see the enable_supervisor_service.sh output above). Fix it and rerun 'vcf_bootstrap.sh <json> --only supervisor-bootstrap' BEFORE vcfa_tenant_bootstrap runs, otherwise the Harbor users are skipped and the VKS clusters get no Harbor CA"
+      fi
       rm -f "${rendered_values_file}"
 
       # Register harbor_hostname with Avi now that harbor-nginx's own

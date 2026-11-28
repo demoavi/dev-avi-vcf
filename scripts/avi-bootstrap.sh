@@ -266,7 +266,10 @@ avi_api 2 2 GET "" api/cloudconnectoruser
 nsx_cloudconnectoruser_uuid=$(echo ${response_body} | jq -c -r '.results[] | select(has("nsxt_credentials")) | .uuid')
 vcenter_cloudconnectoruser_uuid=$(echo ${response_body} | jq -c -r '.results[] | select(has("vcenter_credentials")) | .uuid')
 
-nsx_lookup_json=$(jq -n --arg h "${nsx_url}" --arg c "${nsx_cloudconnectoruser_uuid}" '{host: $h, credentials_uuid: $c}')
+# Avi 32.1.5 answers HTTP 500 "When providing external NSXT host, you must provide explicit username and password" to host + credentials_uuid.
+# With cloud_uuid in the body the call succeeds but is answered from the cloud's own (still empty) inventory: nsxt/tier1s returned no Tier-1, so the
+# cloud was given an empty tier1_lr_id and went CLOUD_STATE_FAILED. Explicit username/password makes Avi ask NSX itself (checked on 32.1.5).
+nsx_lookup_json=$(jq -n --arg h "${nsx_url}" --arg p "${generic_password}" '{host: $h, username: "admin", password: $p}')
 avi_api 2 2 POST "${nsx_lookup_json}" api/nsxt/transportzones
 tz_id=$(echo ${response_body} | jq -c -r --arg arg "VCF-Created-Overlay-Zone" '.resource.nsxt_transportzones[] | select(.name == $arg) | .id')
 
@@ -287,7 +290,9 @@ seg_vip_id=$(echo ${response_body} | jq -c -r --arg arg "$(echo ${nsx_segments_o
 avi_api 2 2 GET "" api/vcenterserver
 vcenter_server_uuid=$(echo ${response_body} | jq -c -r '.results[0].uuid')
 vcenter_server_url=$(echo ${response_body} | jq -c -r '.results[0].vcenter_url')
-avi_api 2 2 POST "$(jq -n --arg h "${vcenter_server_url}" --arg c "${vcenter_cloudconnectoruser_uuid}" '{host: $h, credentials_uuid: $c}')" api/vcenter/contentlibraries
+# Avi 32.1.5: host + credentials_uuid alone gives HTTP 500 "When providing host, username and password are required"; with the NSX cloud's
+# cloud_uuid and the vcenterserver uuid in the body the lookup works (checked on 32.1.5, also with host + credentials_uuid kept in the body)
+avi_api 2 2 POST "$(jq -n --arg u "${cloud_uuid}" --arg v "${vcenter_server_uuid}" --arg h "${vcenter_server_url}" --arg c "${vcenter_cloudconnectoruser_uuid}" '{cloud_uuid: $u, vcenter_uuid: $v, host: $h, credentials_uuid: $c}')" api/vcenter/contentlibraries
 avi_content_library_id=$(echo ${response_body} | jq -c -r --arg arg "${avi_content_library_name}" '.resource.vcenter_clibs[] | select(.name == $arg) | .id')
 avi_api 2 2 PATCH "$(jq -n --arg id "${avi_content_library_id}" '{add: {content_lib: {id: $id}}}')" "api/vcenterserver/${vcenter_server_uuid}"
 
@@ -299,7 +304,13 @@ cloud_update_json=$(jq -n --arg tz "${tz_id}" --arg t1m "${t1_mgmt_id}" --arg se
       management_network_config: {tz_type: "OVERLAY", transport_zone: $tz, overlay_segment: {tier1_lr_id: $t1m, segment_id: $segm}},
       data_network_config: {tz_type: "OVERLAY", transport_zone: $tz, tier1_segment_config: {segment_config_mode: "TIER1_SEGMENT_MANUAL", manual: {tier1_lrs: [{tier1_lr_id: $t1v, segment_id: $segv}]}}}
   }}}')
-avi_api 2 2 PATCH "${cloud_update_json}" "api/cloud/${cloud_uuid}"
+avi_api 2 2 GET "" "api/cloud/${cloud_uuid}"
+if echo ${response_body} | jq -e '[.nsxt_configuration.management_network_config.overlay_segment.tier1_lr_id, (.nsxt_configuration.data_network_config.tier1_segment_config.manual.tier1_lrs[]?.tier1_lr_id)] | any(. == "")' > /dev/null; then
+  log_notify "the NSX cloud holds an empty Tier-1 id from an earlier run, rewriting its placement"
+  avi_api 2 2 PUT "$(echo ${response_body} | jq -c --argjson u "${cloud_update_json}" '.nsxt_configuration += $u.add.nsxt_configuration')" "api/cloud/${cloud_uuid}"
+else
+  avi_api 2 2 PATCH "${cloud_update_json}" "api/cloud/${cloud_uuid}"
+fi
 
 #
 # DNS profile, then re-login (matching the reference's own wait+relogin
@@ -345,11 +356,33 @@ avi_login
 #
 # IPAM profile + cloud ipam/dns refs
 #
-avi_api 2 2 GET "" api/network
-vip_uuid=$(echo ${response_body} | jq -c -r --arg arg "$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .display_name')" '.results[] | select(.name == $arg) | .uuid')
+vip_net_name=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .display_name')
+# the NSX cloud discovers its networks some time after the placement above; an empty uuid made the next calls build "/api/network/"
+# (Avi accepted it for the IPAM profile and answered 405 to the network PATCH), so wait for the network and stop if it never shows up
+attempt_vip_net=0
+while true ; do
+  avi_api 2 2 GET "" "api/network?page_size=200"
+  vip_uuid=$(echo ${response_body} | jq -c -r --arg arg "${vip_net_name}" '.results[] | select(.name == $arg) | .uuid')
+  [ -n "${vip_uuid}" ] && break
+  ((attempt_vip_net++))
+  if [ ${attempt_vip_net} -ge 30 ]; then
+    avi_api 2 2 GET "" "api/cloud/${cloud_uuid}/status"
+    log_notify "ERROR: Avi has no network named ${vip_net_name} after 10 minutes (cloud state: $(echo ${response_body} | jq -c -r '[.state, .reason] | join(" - ")'))"
+    exit 100
+  fi
+  log_only "waiting for Avi to discover the network ${vip_net_name} (attempt ${attempt_vip_net} of 30)"
+  sleep 20
+done
 avi_api 2 2 GET "" "api/ipamdnsproviderprofile?name=ipam-avi"
 if [ "$(echo ${response_body} | jq -c -r '.count // 0')" -gt 0 ]; then
-  log_only "IPAM profile ipam-avi already exists, skipping creation"
+  ipam_uuid=$(echo ${response_body} | jq -c -r '.results[0].uuid')
+  if [ "$(echo ${response_body} | jq -c -r '.results[0].internal_profile.usable_networks[0].nw_ref // ""' | awk -F/ '{print $NF}')" != "${vip_uuid}" ]; then
+    # a failed run once created it with "/api/network/" (empty uuid): point it at the VIP network
+    log_notify "IPAM profile ipam-avi did not point at ${vip_net_name}, correcting it"
+    avi_api 2 2 PATCH "$(jq -n --arg ref "/api/network/${vip_uuid}" '{replace: {internal_profile: {usable_networks: [{nw_ref: $ref}]}}}')" "api/ipamdnsproviderprofile/${ipam_uuid}"
+  else
+    log_only "IPAM profile ipam-avi already exists, skipping creation"
+  fi
 else
   avi_api 2 2 POST "$(jq -n --arg ref "/api/network/${vip_uuid}" '{name: "ipam-avi", type: "IPAMDNS_TYPE_INTERNAL", internal_profile: {usable_networks: [{nw_ref: $ref}]}}')" api/ipamdnsproviderprofile
 fi
