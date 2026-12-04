@@ -238,7 +238,9 @@ phase_supervisor() {
 }
 
 phase_k8s_shared() { shutdown_group "k8s-shared workers" "${PAT_K8S_SHARED}w" 180; shutdown_group "k8s-shared control plane" "${PAT_K8S_SHARED}cp" 180; }
-phase_vsp_vms() { shutdown_group "vsp" "${PAT_VSP}" 300; }
+# 900 s, not 300: on the shared 12-org vApp (2026-12-04) one of the 4 VSP VMs needed more than 300 s after the Broadcom script and the phase failed, although the
+# VM was off a few minutes later. The wait ends as soon as every VM is off, so a longer ceiling costs nothing when they stop quickly.
+phase_vsp_vms() { shutdown_group "vsp" "${PAT_VSP}" 900; }
 phase_avi() { shutdown_group "avi service engines" "${PAT_AVI_SE}" 180; shutdown_group "avi controller" "${PAT_AVI_CTRL}" 300; }
 phase_nsx() { shutdown_group "nsx edges" "${PAT_NSX_EDGE}" 180; shutdown_group "nsx manager" "${PAT_NSX_MGR}" 300; }
 phase_operations() { shutdown_group "operations" "${PAT_OPS}" 300; }
