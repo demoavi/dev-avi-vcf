@@ -3,11 +3,11 @@
 # Ordered, gated START of the nested VCF platform after a shutdown, run ON THE GW (both use cases). It is the counterpart of vcf_shutdown.sh and follows the
 # order of the first real cold start of the SDDC lab (2026-11-16, SHUTDOWN-STARTUP-RECIPE.md section 4) with the corrections made by hand during that run.
 #
-#   vcf_startup.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--auto] [--force] [--no-orgs] [--vcfa-wait-minutes N]
+#   vcf_startup.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--force] [--no-orgs] [--vcfa-wait-minutes N]
 #
 # vApp: VCD starts the vApp by its Start/Stop order (the gw first, the ESX hosts about 2 minutes later); this script then starts what is inside the hosts.
-# It is meant to run by itself after every boot of the gw (--auto, from the @reboot cron entry installed by the finish phase), and by hand or through the
-# diagnostics channel (startup-platform) otherwise.
+# It is a one-time script, started BY HAND on the gw (or through the diagnostics channel, platform-startup): the first start of a vApp made from a template.
+# Nothing starts it by itself: there is no @reboot entry.
 #
 # Phases (each prints what it found; the exit code of a phase goes to the status file; every phase is safe to run again):
 #   identify      this gw is the vApp it thinks it is: its direct IP is the one of the spec (otherwise exit 4: the students' tunnels point at that IP, nothing is
@@ -28,24 +28,22 @@
 #   vcfa-wait     VCF Automation settled: no pod outside Running/Completed for 10 minutes (it took 1 h 15 to 3 h 30 on 2026-11-16; ceiling --vcfa-wait-minutes, default 240)
 #   orgs          vcfa_org.sh add --all (the orgs that vcfa_org.sh delete --all removed); --no-orgs skips it
 #   finish        ssh on the hosts stopped again, the VMs that were on before the shutdown are on, the shutdown inventory is moved aside (the next shutdown takes a
-#                 new one), the cycle-complete marker is removed, the @reboot entry is installed
+#                 new one), the cycle-complete marker is removed
 #
-# --auto     for the cron entry: starts only when vcf_shutdown.sh finished a cycle (platform-state/cycle-complete) and ~/.no-autostart does not exist
 # --force    skips nothing of the gates; it only lets a run start without the cycle-complete marker (a hand start of a platform that was not shut down by the script)
 # --dry-run  changes nothing: discovery and the guards still run, every action is printed as "[dry-run] would: ..."; waits are not performed
 # Status: /home/ubuntu/json/vcf_startup_status.json (same shape as vcf_shutdown_status.json), log: /home/ubuntu/vcf_startup.log.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 jsonFile="$(readlink -f "${1:-}" 2> /dev/null)"
-[ -f "${jsonFile}" ] || { echo "usage: vcf_startup.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--auto] [--force] [--no-orgs] [--vcfa-wait-minutes N]" >&2; exit 1; }
+[ -f "${jsonFile}" ] || { echo "usage: vcf_startup.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--force] [--no-orgs] [--vcfa-wait-minutes N]" >&2; exit 1; }
 shift
-dry_run="false"; start_from=""; only_phase=""; auto="false"; force="false"; no_orgs="false"; vcfa_wait_minutes=240
+dry_run="false"; start_from=""; only_phase=""; force="false"; no_orgs="false"; vcfa_wait_minutes=240
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run="true"; shift ;;
     --from) start_from="${2:?--from needs a phase}"; shift 2 ;;
     --only) only_phase="${2:?--only needs a phase}"; shift 2 ;;
-    --auto) auto="true"; shift ;;
     --force) force="true"; shift ;;
     --no-orgs) no_orgs="true"; shift ;;
     --vcfa-wait-minutes) vcfa_wait_minutes="${2:?--vcfa-wait-minutes needs a number}"; shift 2 ;;
@@ -60,14 +58,11 @@ state_dir=/home/ubuntu/platform-state
 log_file=/home/ubuntu/vcf_startup.log
 vcf_status_file=/home/ubuntu/json/vcf_startup_status.json
 
-# --auto: only after a cycle that vcf_shutdown.sh finished, and never when the kill switch exists
-if [ "${auto}" == "true" ]; then
-  [ ! -e /home/ubuntu/.no-autostart ] || { echo "$(date +%H:%M:%S) vcf_startup --auto: ~/.no-autostart exists: not starting"; exit 0; }
-  [ -e "${state_dir}/cycle-complete" ] || { echo "$(date +%H:%M:%S) vcf_startup --auto: no cycle-complete marker (the platform was not shut down by vcf_shutdown.sh): not starting"; exit 0; }
-elif [ "${force}" != "true" ] && [ "${dry_run}" != "true" ] && [ -z "${only_phase}" ] && [ -z "${start_from}" ] && [ ! -e "${state_dir}/cycle-complete" ]; then
+# a real run starts only after a cycle that vcf_shutdown.sh finished (the marker), unless --force
+if [ "${force}" != "true" ] && [ "${dry_run}" != "true" ] && [ -z "${only_phase}" ] && [ -z "${start_from}" ] && [ ! -e "${state_dir}/cycle-complete" ]; then
   echo "no cycle-complete marker in ${state_dir}: vcf_shutdown.sh did not finish a cycle on this gw. Use --force to start anyway (--dry-run, --from and --only never need it)." >&2; exit 5
 fi
-# one run at a time (a second one, the cron entry after a manual run, leaves quietly)
+# one run at a time (a second one leaves quietly)
 exec 9> "${state_dir}/.startup.lock"
 flock -n 9 || { echo "$(date +%H:%M:%S) vcf_startup: another run holds the lock: exiting"; exit 0; }
 
@@ -427,21 +422,18 @@ phase_finish() {
     say "powered on before the shutdown: $(wc -l < "${state_dir}/powered-on-before.txt"), now: $(wc -l < "${state_dir}/powered-on-after.txt"), not on now: ${off}"
     comm -23 "${state_dir}/powered-on-before.txt" "${state_dir}/powered-on-after.txt" | head -20 | sed 's/^/    not on: /'
   fi
-  [ "${dry_run}" == "true" ] && { say "[dry-run] would: move inventory-before.* aside, remove cycle-complete, install the @reboot entry"; return 0; }
+  [ "${dry_run}" == "true" ] && { say "[dry-run] would: move inventory-before.* aside, remove cycle-complete"; return 0; }
   # the next shutdown takes a NEW inventory (phase_inventory keeps an old one while cycle-complete is missing: it would keep this one)
   for f in inventory-before.json inventory-before.tsv; do [ -e "${state_dir}/${f}" ] && mv -f "${state_dir}/${f}" "${state_dir}/${f%.*}-restored-$(date +%Y%m%d%H%M).${f##*.}"; done
   rm -f "${state_dir}/cycle-complete"
   date +%Y-%m-%dT%H:%M:%S%z > "${state_dir}/startup-done"
-  # the automatic start after a boot: installed once the first start worked, so a template captured from this vApp carries it
-  line="@reboot sleep 120; bash ${script_dir}/vcf_startup.sh ${jsonFile} --auto >> /home/ubuntu/vcf_startup.log 2>&1"
-  crontab -l 2> /dev/null | grep -qF "vcf_startup.sh" || { ( crontab -l 2> /dev/null; echo "${line}" ) | crontab - 2> /dev/null && say "installed the @reboot entry (kill switch: touch ~/.no-autostart)"; }
   say "the platform is started"
 }
 
 # ---- runner (same shape as vcf_shutdown.sh) --------------------------------------------------------------------------------------------------
 for ph in "${start_from}" "${only_phase}"; do [ -z "${ph}" ] && continue; case " ${phases} " in *" ${ph} "*) ;; *) die "unknown phase '${ph}'; phases: ${phases}" ;; esac; done
 [ "${dry_run}" == "true" ] || { vcf_status_uploader="${script_dir}/vapp-diagnostics-upload.sh"; vcf_status_uploader_json="${jsonFile}"; [ "${deployment_kind}" == "vApp" ] && [ -n "${diagnostics_repo:-}" ] && [ -f "${vcf_status_uploader}" ] || { vcf_status_uploader=""; }; }
-run_mode="full"; [ -n "${start_from}" ] && run_mode="from:${start_from}"; [ -n "${only_phase}" ] && run_mode="only:${only_phase}"; [ "${dry_run}" == "true" ] && run_mode="${run_mode}+dry-run"; [ "${auto}" == "true" ] && run_mode="${run_mode}+auto"
+run_mode="full"; [ -n "${start_from}" ] && run_mode="from:${start_from}"; [ -n "${only_phase}" ] && run_mode="only:${only_phase}"; [ "${dry_run}" == "true" ] && run_mode="${run_mode}+dry-run"
 if [ "${dry_run}" != "true" ]; then vcf_status_run_start "${phases}" "${run_mode}" "${jsonFile}"; trap vcf_status_exit EXIT; fi
 say "vcf_startup.sh ${run_mode} on a ${deployment_kind} gw, ${bn}, hosts: $(echo ${host_ips} | tr '\n' ' ')"
 started="false"; [ -z "${start_from}" ] && started="true"; idx=0

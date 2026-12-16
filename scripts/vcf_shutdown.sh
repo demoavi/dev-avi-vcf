@@ -3,11 +3,11 @@
 # Ordered, guarded shutdown of the nested VCF platform, run ON THE GW (both use cases). Source: the recipe SHUTDOWN-STARTUP-RECIPE.md (first full run
 # 2026-11-16) and the HOL Shutdown.zip order, with what that run corrected. The matching startup is vcf_startup.sh (later).
 #
-#   vcf_shutdown.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--skip-flush] [--flush-minutes N] [--poweroff-gw]
+#   vcf_shutdown.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--skip-flush] [--flush-minutes N] [--poweroff-gw] [--keep-orgs]
 #
 # What it does, in this order (phases; each prints what it found, the exit code of a phase is recorded in the status file):
 #   precheck      refuses unless every VCF-A org of the spec is removed (vcfa_org.sh delete --all leaves /home/<org>/.delete); nothing else of the
-#                 pipeline is running; the nested vCenter and every host answer. Exit code 2 when an org is still there.
+#                 pipeline is running; the nested vCenter and every host answer. Exit code 2 when an org is still there, unless --keep-orgs (experiment: the orgs stay).
 #   inventory     VM name, power state, host (and the pre-shutdown placement the startup needs: edges!) into /home/ubuntu/platform-state/
 #   vcfa          VCF Automation: scale vmsp-operator to 0, guest shutdown
 #   vsp           Broadcom vcf_services_runtime_shutdown.sh on the VSP control-plane node (Broadcom Confidential: NOT in any repo, see VSP_SHUTDOWN_SCRIPT)
@@ -37,9 +37,9 @@
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 jsonFile="$(readlink -f "${1:-}" 2> /dev/null)"
-[ -f "${jsonFile}" ] || { echo "usage: vcf_shutdown.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--skip-flush] [--flush-minutes N] [--poweroff-gw]" >&2; exit 1; }
+[ -f "${jsonFile}" ] || { echo "usage: vcf_shutdown.sh <deployment json> [--dry-run] [--from <phase> | --only <phase>] [--skip-flush] [--flush-minutes N] [--poweroff-gw] [--keep-orgs]" >&2; exit 1; }
 shift
-dry_run="false"; start_from=""; only_phase=""; skip_flush="false"; flush_minutes=45; poweroff_gw="false"
+dry_run="false"; start_from=""; only_phase=""; skip_flush="false"; flush_minutes=45; poweroff_gw="false"; keep_orgs="false"
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run="true"; shift ;;
@@ -48,6 +48,7 @@ while [ $# -gt 0 ]; do
     --skip-flush) skip_flush="true"; shift ;;
     --flush-minutes) flush_minutes="${2:?--flush-minutes needs a number}"; shift 2 ;;
     --poweroff-gw) poweroff_gw="true"; shift ;;
+    --keep-orgs) keep_orgs="true"; shift ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -140,7 +141,11 @@ phase_precheck() {
   local o left="" running
   # 1. the orgs: removed with vcfa_org.sh delete --all (a locked account with /home/<org>/.delete is the marker of a removed org)
   for o in $(echo "${vcf_a_organizations}" | jq -r '.[].name'); do [ -e "/home/${o}/.delete" ] || left="${left} ${o}"; done
-  if [ -n "${left}" ]; then
+  if [ "${keep_orgs}" == "true" ]; then
+    # EXPERIMENT (2026-12-16): the orgs stay, with their VKS clusters, Avi virtual services and pods; nothing is deleted. The VKS node VMs are shut down by the
+    # stragglers phase like any other VM (guest shutdown), and must come back with the Supervisor at the next start. The marker-less orgs are only counted here.
+    say "--keep-orgs: the orgs stay ($(echo "${vcf_a_organizations}" | jq -r '.[].name' | wc -l) in the spec, $(for o in $(echo "${vcf_a_organizations}" | jq -r '.[].name'); do [ -e "/home/${o}/.delete" ] && echo "${o}"; done | wc -l) removed by marker): nothing of them is cleaned or paused"
+  elif [ -n "${left}" ]; then
     if [ "${dry_run}" == "true" ]; then warn "orgs not removed yet:${left} (a real run refuses here, exit 2)"; else say "orgs not removed yet:${left}: run  vcfa_org.sh delete --all  first (this is the enforced order)"; return 2; fi
   else say "every org of the spec is removed (markers present)"; fi
   # 2. nothing else is running

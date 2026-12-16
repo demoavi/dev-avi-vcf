@@ -27,7 +27,7 @@
 #                                powered off afterwards by the operator through VCD, not by the gw.
 #   platform-startup             vcf_startup.sh <json>: starts the nested platform in order, gated (see the script). args: dry_run (--dry-run),
 #                                no_orgs (--no-orgs), from (a phase of vcf_startup.sh: --from, resumes a run that stopped), force (--force: without the
-#                                cycle-complete marker of a finished shutdown). Normally it runs by itself after a boot (the @reboot entry, --auto).
+#                                cycle-complete marker of a finished shutdown). It is a one-time start, normally by hand on the gw.
 # No conflict: the others start only when no bootstrap phase, vcfa_org.sh or cleaning run is on the gw and no earlier command is still
 # running; until then the command is "waiting" and is looked at again every minute until it expires. One command at a time.
 #
