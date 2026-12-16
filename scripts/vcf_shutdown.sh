@@ -12,6 +12,7 @@
 #   vcfa          VCF Automation: scale vmsp-operator to 0, guest shutdown
 #   vsp           Broadcom vcf_services_runtime_shutdown.sh on the VSP control-plane node (Broadcom Confidential: NOT in any repo, see VSP_SHUTDOWN_SCRIPT)
 #   wcp           stop WCP on the vCenter (ssh root, `shell vmon-cli -k wcp`)
+#   vks           (only when orgs were kept, --keep-orgs) the VKS node VMs: workers, then control planes, right after WCP stops
 #   supervisor    Supervisor control-plane VM(s): vCenter refuses (NoPermission), so through the ESX host directly
 #   k8s-shared    shared k8s VMs (workers, then control plane)
 #   vsp-vms       the VSP VMs (after the script)
@@ -78,7 +79,7 @@ vc_fqdn="${bn}-vc01.${domain}"
 host_ips="$(echo "${ips_esxi}" | jq -r '.[]')"
 [ -n "${host_ips}" ] || die "ips_esxi is empty: no hosts to work with"
 # VM name patterns (regular expressions on the VM name); override with the environment when a deployment names things differently
-: "${PAT_VCFA:=^${bn}-auto-platform}" "${PAT_VSP:=^${bn}-vsp01-}" "${PAT_SUPERVISOR:=^SupervisorControlPlaneVM}" "${PAT_K8S_SHARED:=^k8s-shared-}"
+: "${PAT_VCFA:=^${bn}-auto-platform}" "${PAT_VSP:=^${bn}-vsp01-}" "${PAT_SUPERVISOR:=^SupervisorControlPlaneVM}" "${PAT_K8S_SHARED:=^k8s-shared-}" "${PAT_VKS:=^org-[0-9]+-vks-}"
 : "${PAT_AVI_SE:=^vcf_Avi-se-}" "${PAT_AVI_CTRL:=^${bn}-avi-node}" "${PAT_NSX_EDGE:=^edge-[0-9]}" "${PAT_NSX_MGR:=^${bn}-nsx[0-9]}"
 : "${PAT_OPS:=^${bn}-(collector|ops[0-9]|license)}" "${PAT_SDDCM:=^${bn}-sddcm$}" "${PAT_VC:=^${bn}-vc01$}"
 # the Broadcom script (KB 440874) is Broadcom Confidential: it comes with the gw-tools ISO (copied to /home/ubuntu/ as ubuntu:ubuntu, mode 600, so it is run with bash, not executed), never from a repo
@@ -134,7 +135,7 @@ fi
 plat_wait_off() { local name="$1" limit="$2" t0; t0=$(date +%s); while [ "$(plat_state "${name}")" != "poweredOff" ]; do [ $(( $(date +%s) - t0 )) -gt "${limit}" ] && return 1; sleep 5; done; return 0; }
 
 # ---- the phases --------------------------------------------------------------------------------------------------------------------------
-phases="precheck inventory vcfa vsp wcp supervisor k8s-shared vsp-vms avi nsx operations sddc-manager vcenter audit stragglers flush hosts installer ready"
+phases="precheck inventory vcfa vsp wcp vks supervisor k8s-shared vsp-vms avi nsx operations sddc-manager vcenter audit stragglers flush hosts installer ready"
 audit_left=-1   # powered-on VMs found by the last audit (-1 = not audited in this run)
 
 phase_precheck() {
@@ -229,6 +230,13 @@ phase_wcp() {
   sleep 10
   out=$(sshpass -e ssh -o StrictHostKeyChecking=accept-new -o PreferredAuthentications=password -o ConnectTimeout=15 "root@${vc_fqdn}" "shell vmon-cli -s wcp" 2> /dev/null | grep -E "RunState" | head -1)
   say "  ${out}"; [[ "${out}" == *STOPPED* ]] || return 1
+}
+
+# the VKS node VMs of the orgs that stayed (--keep-orgs): workers, then control planes, right after WCP is stopped (its VM operator would power a VM that is
+# off back on) and while the Supervisor, Avi, NSX and vCenter are still up. Without orgs there is nothing to do. (a worker is named <org>-vks-<id>-node-pool-...)
+phase_vks() {
+  [ "$(vm_paths "${PAT_VKS}" | wc -l)" -gt 0 ] || { say "no VKS node VM found: nothing to do"; return 0; }
+  shutdown_group "vks workers" "${PAT_VKS}.*node-pool" 300; shutdown_group "vks control planes" "${PAT_VKS}" 300
 }
 
 phase_supervisor() {
