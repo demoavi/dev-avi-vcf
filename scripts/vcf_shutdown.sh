@@ -198,7 +198,9 @@ REMOTE_EOF
       rm -f "${rs}"
     fi
   fi
-  shutdown_group "vcfa" "${PAT_VCFA}" 300
+  # 900 s, not 300: with 6 live orgs (--keep-orgs test, 2026-12-16) the VCF Automation node needed a little over 300 s and the phase failed although the VM was off a minute
+  # later (135 s with no orgs). The wait ends as soon as the VM is off, so a longer ceiling costs nothing when it stops quickly.
+  shutdown_group "vcfa" "${PAT_VCFA}" 900
 }
 
 phase_vsp() {
@@ -234,9 +236,16 @@ phase_wcp() {
 
 # the VKS node VMs of the orgs that stayed (--keep-orgs): workers, then control planes, right after WCP is stopped (its VM operator would power a VM that is
 # off back on) and while the Supervisor, Avi, NSX and vCenter are still up. Without orgs there is nothing to do. (a worker is named <org>-vks-<id>-node-pool-...)
+# Through the host that runs each VM, not through vCenter: like the Supervisor VMs they are owned by the Supervisor, and the first try through vCenter (2026-12-16)
+# left all 12 nodes on after 2 x 300 s with no error shown.
 phase_vks() {
-  [ "$(vm_paths "${PAT_VKS}" | wc -l)" -gt 0 ] || { say "no VKS node VM found: nothing to do"; return 0; }
-  shutdown_group "vks workers" "${PAT_VKS}.*node-pool" 300; shutdown_group "vks control planes" "${PAT_VKS}" 300
+  local ip n=0
+  for ip in ${host_ips}; do n=$((n + $(vm_paths "${PAT_VKS}" "${ip}" | wc -l))); done
+  [ "${n}" -gt 0 ] || { say "no VKS node VM found: nothing to do"; return 0; }
+  local rc=0
+  for ip in ${host_ips}; do shutdown_group "vks workers@${ip}" "${PAT_VKS}.*node-pool" 300 "${ip}" || rc=1; done
+  for ip in ${host_ips}; do shutdown_group "vks control planes@${ip}" "${PAT_VKS}" 300 "${ip}" || rc=1; done
+  return "${rc}"
 }
 
 phase_supervisor() {
