@@ -12,7 +12,6 @@
 #   vcfa          VCF Automation: scale vmsp-operator to 0, guest shutdown
 #   vsp           Broadcom vcf_services_runtime_shutdown.sh on the VSP control-plane node (Broadcom Confidential: NOT in any repo, see VSP_SHUTDOWN_SCRIPT)
 #   wcp           stop WCP on the vCenter (ssh root, `shell vmon-cli -k wcp`)
-#   vks           (only when orgs were kept, --keep-orgs) the VKS node VMs: workers, then control planes, right after WCP stops
 #   supervisor    Supervisor control-plane VM(s): vCenter refuses (NoPermission), so through the ESX host directly
 #   k8s-shared    shared k8s VMs (workers, then control plane)
 #   vsp-vms       the VSP VMs (after the script)
@@ -28,7 +27,7 @@
 #                 hosts is started for it and put back as it was
 #   hosts         HARD GUARD: refuses (exit 3) while any VM is powered on or the audit was not clean; then ShutdownHost (force) on every host, staggered
 #   installer     the VCF Installer VM (outside the nested vCenter)
-#   ready         status.ready_for_poweroff = true. The gw cannot power itself off cleanly from here: vApp = the operator undeploys the vApp through VCD;
+#   ready         status.ready_for_poweroff = true, the marker cycle-complete, and (vApp) the @reboot entry of vcf_startup.sh --auto. The gw cannot power itself off cleanly from here: vApp = the operator undeploys the vApp through VCD;
 #                 sddc = `--poweroff-gw` schedules `shutdown -h +2`.
 #
 # Power operations OUTSIDE the nested vCenter (hosts, installer) depend on the use case: sddc through the underlay vCenter (govc), vApp through VCD
@@ -79,7 +78,7 @@ vc_fqdn="${bn}-vc01.${domain}"
 host_ips="$(echo "${ips_esxi}" | jq -r '.[]')"
 [ -n "${host_ips}" ] || die "ips_esxi is empty: no hosts to work with"
 # VM name patterns (regular expressions on the VM name); override with the environment when a deployment names things differently
-: "${PAT_VCFA:=^${bn}-auto-platform}" "${PAT_VSP:=^${bn}-vsp01-}" "${PAT_SUPERVISOR:=^SupervisorControlPlaneVM}" "${PAT_K8S_SHARED:=^k8s-shared-}" "${PAT_VKS:=^org-[0-9]+-vks-}"
+: "${PAT_VCFA:=^${bn}-auto-platform}" "${PAT_VSP:=^${bn}-vsp01-}" "${PAT_SUPERVISOR:=^SupervisorControlPlaneVM}" "${PAT_K8S_SHARED:=^k8s-shared-}"
 : "${PAT_AVI_SE:=^vcf_Avi-se-}" "${PAT_AVI_CTRL:=^${bn}-avi-node}" "${PAT_NSX_EDGE:=^edge-[0-9]}" "${PAT_NSX_MGR:=^${bn}-nsx[0-9]}"
 : "${PAT_OPS:=^${bn}-(collector|ops[0-9]|license)}" "${PAT_SDDCM:=^${bn}-sddcm$}" "${PAT_VC:=^${bn}-vc01$}"
 # the Broadcom script (KB 440874) is Broadcom Confidential: it comes with the gw-tools ISO (copied to /home/ubuntu/ as ubuntu:ubuntu, mode 600, so it is run with bash, not executed), never from a repo
@@ -135,7 +134,7 @@ fi
 plat_wait_off() { local name="$1" limit="$2" t0; t0=$(date +%s); while [ "$(plat_state "${name}")" != "poweredOff" ]; do [ $(( $(date +%s) - t0 )) -gt "${limit}" ] && return 1; sleep 5; done; return 0; }
 
 # ---- the phases --------------------------------------------------------------------------------------------------------------------------
-phases="precheck inventory vcfa vsp wcp vks supervisor k8s-shared vsp-vms avi nsx operations sddc-manager vcenter audit stragglers flush hosts installer ready"
+phases="precheck inventory vcfa vsp wcp supervisor k8s-shared vsp-vms avi nsx operations sddc-manager vcenter audit stragglers flush hosts installer ready"
 audit_left=-1   # powered-on VMs found by the last audit (-1 = not audited in this run)
 
 phase_precheck() {
@@ -232,20 +231,6 @@ phase_wcp() {
   sleep 10
   out=$(sshpass -e ssh -o StrictHostKeyChecking=accept-new -o PreferredAuthentications=password -o ConnectTimeout=15 "root@${vc_fqdn}" "shell vmon-cli -s wcp" 2> /dev/null | grep -E "RunState" | head -1)
   say "  ${out}"; [[ "${out}" == *STOPPED* ]] || return 1
-}
-
-# the VKS node VMs of the orgs that stayed (--keep-orgs): workers, then control planes, right after WCP is stopped (its VM operator would power a VM that is
-# off back on) and while the Supervisor, Avi, NSX and vCenter are still up. Without orgs there is nothing to do. (a worker is named <org>-vks-<id>-node-pool-...)
-# Through the host that runs each VM, not through vCenter: like the Supervisor VMs they are owned by the Supervisor, and the first try through vCenter (2026-12-16)
-# left all 12 nodes on after 2 x 300 s with no error shown.
-phase_vks() {
-  local ip n=0
-  for ip in ${host_ips}; do n=$((n + $(vm_paths "${PAT_VKS}" "${ip}" | wc -l))); done
-  [ "${n}" -gt 0 ] || { say "no VKS node VM found: nothing to do"; return 0; }
-  local rc=0
-  for ip in ${host_ips}; do shutdown_group "vks workers@${ip}" "${PAT_VKS}.*node-pool" 300 "${ip}" || rc=1; done
-  for ip in ${host_ips}; do shutdown_group "vks control planes@${ip}" "${PAT_VKS}" 300 "${ip}" || rc=1; done
-  return "${rc}"
 }
 
 phase_supervisor() {
@@ -376,6 +361,12 @@ phase_ready() {
   [ "${dry_run}" == "true" ] && return 0
   touch "${state_dir}/cycle-complete"
   vcf_status_update '.ready_for_poweroff = true | .ready_at = $now'
+  # vApp: the automatic start after the first boot of a copy of the template made from this vApp. The entry stays in the crontab for good; what makes it act ONCE is the
+  # marker cycle-complete just written: vcf_startup.sh --auto starts only while it exists, and the finish phase of a successful start removes it (a new shutdown writes it again).
+  if [ "${deployment_kind}" == "vApp" ]; then
+    local line="@reboot sleep 120; bash ${script_dir}/vcf_startup.sh ${jsonFile} --auto >> /home/ubuntu/vcf_startup.log 2>&1"
+    crontab -l 2> /dev/null | grep -qF "vcf_startup.sh" || { ( crontab -l 2> /dev/null; echo "${line}" ) | crontab - 2> /dev/null && say "installed the @reboot entry of vcf_startup.sh --auto (kill switch: touch ~/.no-autostart)"; }
+  fi
   if [ "${poweroff_gw}" == "true" ]; then say "--poweroff-gw: shutdown -h in 2 minutes"; sudo shutdown -h +2 "vcf_shutdown.sh: platform is down, gw power-off" > /dev/null 2>&1; fi
 }
 

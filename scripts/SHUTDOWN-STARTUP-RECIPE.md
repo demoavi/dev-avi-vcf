@@ -21,6 +21,7 @@ Save an inventory (name, power, host moref, IP) before and compare after. Host m
 
 ## 2. Preconditions
 - Remove the VCF-A orgs first (`vcfa_org.sh delete --all`): no VKS clusters, no per-org Avi objects, nothing to pause. Needs `--force` for an org held by a student.
+  **Or keep them (`vcf_shutdown.sh --keep-orgs`, tested 2026-12-16 on a 6-org vApp):** the orgs must then be clean (the operator's responsibility, Confluence page "Clean gate"). The VKS node VMs are shut down in `stragglers`, AFTER the Supervisor VMs: before that the Supervisor's VM operator powers them back on (seen: nodes flipping on and off for 20 minutes, with a risk that Cluster API replaces machines it takes for unhealthy). Through vCenter the guest shutdown of those VMs is refused or ignored; through their hosts it works. After the template copy all six clusters were Available with their old machines, and the start took 42 minutes instead of 2 h 25.
   Found and fixed while doing this: deployments must go before waiting for Avi to empty; PVCs left in the namespace (AKO's log volumes) must be removed
   before the namespace; Avi certificates must go child before parent. All in `vcfa_org.sh`.
 - Nothing running on the gw (no bootstrap phase, no `vcfa_org.sh`).

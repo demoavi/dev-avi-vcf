@@ -22,12 +22,12 @@
 #   bootstrap-from               vcf_bootstrap.sh <json> --from <args.phase>  (the phase must be in vcf_bootstrap.sh's list)
 #   platform-shutdown            vcf_shutdown.sh <json>: shuts the nested platform down in order (VCF Automation, VSP, Supervisor, Avi, NSX, SDDC Manager,
 #                                vCenter, vSAN flush, ESX hosts) and leaves the gw running; refuses (exit 2) while an org is not deleted (vcfa_org.sh delete --all
-#                                first). args: dry_run (--dry-run), skip_flush (--skip-flush), flush_minutes (0-240, --flush-minutes),
+#                                first) unless keep_orgs. args: dry_run (--dry-run), skip_flush (--skip-flush), keep_orgs (--keep-orgs: the orgs stay), flush_minutes (0-240, --flush-minutes),
 #                                from (a phase of vcf_shutdown.sh: --from, resumes a run that stopped). The vApp itself is
 #                                powered off afterwards by the operator through VCD, not by the gw.
 #   platform-startup             vcf_startup.sh <json>: starts the nested platform in order, gated (see the script). args: dry_run (--dry-run),
 #                                no_orgs (--no-orgs), from (a phase of vcf_startup.sh: --from, resumes a run that stopped), force (--force: without the
-#                                cycle-complete marker of a finished shutdown). It is a one-time start, normally by hand on the gw.
+#                                cycle-complete marker of a finished shutdown). Normally it runs by itself once after the first boot of a copy of a template (the @reboot entry, --auto).
 # No conflict: the others start only when no bootstrap phase, vcfa_org.sh or cleaning run is on the gw and no earlier command is still
 # running; until then the command is "waiting" and is looked at again every minute until it expires. One command at a time.
 #
@@ -135,12 +135,13 @@ case "${action}" in
     case "${fm}" in ''|*[!0-9]*) [ -z "${fm}" ] || finish_without_running refused "args.flush_minutes is not a whole number" ;; *) [ "${fm}" -le 240 ] || finish_without_running refused "args.flush_minutes is more than 240" ;; esac
     skf=(); [ "$(echo "${args}" | jq -r '.skip_flush // false')" == "true" ] && skf=(--skip-flush)
     fmo=(); [ -n "${fm}" ] && fmo=(--flush-minutes "${fm}")
+    kpo=(); [ "$(echo "${args}" | jq -r '.keep_orgs // false')" == "true" ] && kpo=(--keep-orgs)   # the orgs stay in the template: the shutdown does not require them to be removed
     frm=(); fp=$(echo "${args}" | jq -r '.from // empty')   # resume a run that stopped: the phases before it are not done again
     if [ -n "${fp}" ]; then
       sd_phases=$(sed -n 's/^phases="\(.*\)"$/\1/p' "${script_dir}/vcf_shutdown.sh" | head -1)
       case " ${sd_phases} " in *" ${fp} "*) frm=(--from "${fp}") ;; *) finish_without_running refused "args.from is not a phase of vcf_shutdown.sh" ;; esac
     fi
-    cmd=(bash "${script_dir}/vcf_shutdown.sh" "${jsonFile}" "${dry[@]}" "${skf[@]}" "${fmo[@]}" "${frm[@]}") ;;
+    cmd=(bash "${script_dir}/vcf_shutdown.sh" "${jsonFile}" "${dry[@]}" "${skf[@]}" "${fmo[@]}" "${frm[@]}" "${kpo[@]}") ;;
   platform-startup)
     sdr=(); [ "$(echo "${args}" | jq -r '.no_orgs // false')" == "true" ] && sdr+=(--no-orgs); [ "$(echo "${args}" | jq -r '.force // false')" == "true" ] && sdr+=(--force)
     fp=$(echo "${args}" | jq -r '.from // empty')
