@@ -470,6 +470,7 @@ phase_finish() {
   rm -f "${state_dir}/cycle-complete"
   date +%Y-%m-%dT%H:%M:%S%z > "${state_dir}/startup-done"
   say "the platform is started"
+  log_notify "vcf_startup.sh: the platform is started (run ${run_mode}; VMs that were on before the shutdown and are not on now: ${off}). Next: check the orgs and the VKS clusters, then use the vApp."
 }
 
 # ---- runner (same shape as vcf_shutdown.sh) --------------------------------------------------------------------------------------------------
@@ -478,6 +479,7 @@ for ph in "${start_from}" "${only_phase}"; do [ -z "${ph}" ] && continue; case "
 run_mode="full"; [ -n "${start_from}" ] && run_mode="from:${start_from}"; [ -n "${only_phase}" ] && run_mode="only:${only_phase}"; [ "${dry_run}" == "true" ] && run_mode="${run_mode}+dry-run"; [ "${auto}" == "true" ] && run_mode="${run_mode}+auto"
 if [ "${dry_run}" != "true" ]; then vcf_status_run_start "${phases}" "${run_mode}" "${jsonFile}"; trap vcf_status_exit EXIT; fi
 say "vcf_startup.sh ${run_mode} on a ${deployment_kind} gw, ${bn}, hosts: $(echo ${host_ips} | tr '\n' ' ')"
+[ "${dry_run}" == "true" ] || log_notify "vcf_startup.sh ${run_mode} started (takes about 40 minutes with the orgs kept, 2 to 3 hours when they are added back)"
 started="false"; [ -z "${start_from}" ] && started="true"; idx=0
 for phase in ${phases}; do
   idx=$((idx + 1))
@@ -487,7 +489,7 @@ for phase in ${phases}; do
   [ "${dry_run}" == "true" ] || { vcf_status_phase_start "${phase}" "${idx}"; t0=$(date +%s); }
   "phase_${phase//-/_}"; rc=$?
   [ "${dry_run}" == "true" ] || vcf_status_phase_end "${phase}" "${rc}" "$(( $(date +%s) - t0 ))" "bash ${script_dir}/vcf_startup.sh ${jsonFile} --from ${phase}"
-  if [ "${rc}" -ne 0 ]; then say "phase ${phase} failed (exit code ${rc}): stopping. Resume: bash ${script_dir}/vcf_startup.sh ${jsonFile} --from ${phase}"; exit "${rc}"; fi
+  if [ "${rc}" -ne 0 ]; then say "phase ${phase} failed (exit code ${rc}): stopping. Resume: bash ${script_dir}/vcf_startup.sh ${jsonFile} --from ${phase}"; [ "${dry_run}" == "true" ] || log_notify "vcf_startup.sh: phase ${phase} FAILED (exit code ${rc}). Resume on the gw: bash ${script_dir}/vcf_startup.sh ${jsonFile} --from ${phase}"; exit "${rc}"; fi
 done
 [ "${dry_run}" == "true" ] || vcf_status_run_end
 say "done"

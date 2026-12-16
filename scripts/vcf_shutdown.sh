@@ -367,6 +367,8 @@ phase_ready() {
     local line="@reboot sleep 120; bash ${script_dir}/vcf_startup.sh ${jsonFile} --auto >> /home/ubuntu/vcf_startup.log 2>&1"
     crontab -l 2> /dev/null | grep -qF "vcf_startup.sh" || { ( crontab -l 2> /dev/null; echo "${line}" ) | crontab - 2> /dev/null && say "installed the @reboot entry of vcf_startup.sh --auto (kill switch: touch ~/.no-autostart)"; }
   fi
+  local armed="no"; crontab -l 2> /dev/null | grep -qF "vcf_startup.sh" && armed="yes"
+  log_notify "vcf_shutdown.sh: the platform is down, READY FOR POWER-OFF (orgs $([ "${keep_orgs}" == "true" ] && echo kept || echo "removed"); cycle-complete marker written; @reboot auto-start entry installed: ${armed}). Next: poweroff-vapp, then capture-template."
   if [ "${poweroff_gw}" == "true" ]; then say "--poweroff-gw: shutdown -h in 2 minutes"; sudo shutdown -h +2 "vcf_shutdown.sh: platform is down, gw power-off" > /dev/null 2>&1; fi
 }
 
@@ -385,7 +387,7 @@ for phase in ${phases}; do
   [ "${dry_run}" == "true" ] || { vcf_status_phase_start "${phase}" "${idx}"; t0=$(date +%s); }
   "phase_${phase//-/_}"; rc=$?
   [ "${dry_run}" == "true" ] || vcf_status_phase_end "${phase}" "${rc}" "$(( $(date +%s) - t0 ))" "bash ${script_dir}/vcf_shutdown.sh ${jsonFile} --from ${phase}"
-  if [ "${rc}" -ne 0 ]; then say "phase ${phase} failed (exit code ${rc}): stopping. Resume: bash ${script_dir}/vcf_shutdown.sh ${jsonFile} --from ${phase}"; exit "${rc}"; fi
+  if [ "${rc}" -ne 0 ]; then say "phase ${phase} failed (exit code ${rc}): stopping. Resume: bash ${script_dir}/vcf_shutdown.sh ${jsonFile} --from ${phase}"; [ "${dry_run}" == "true" ] || log_notify "vcf_shutdown.sh: phase ${phase} FAILED (exit code ${rc}). Resume: bash ${script_dir}/vcf_shutdown.sh ${jsonFile} --from ${phase}"; exit "${rc}"; fi
 done
 [ "${dry_run}" == "true" ] || vcf_status_run_end
 say "done"
