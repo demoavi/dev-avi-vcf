@@ -353,53 +353,53 @@ else
 fi
 avi_login
 
-#
-# IPAM profile + cloud ipam/dns refs
-#
-vip_net_name=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .display_name')
-# the NSX cloud discovers its networks some time after the placement above; an empty uuid made the next calls build "/api/network/"
-# (Avi accepted it for the IPAM profile and answered 405 to the network PATCH), so wait for the network and stop if it never shows up
-attempt_vip_net=0
-while true ; do
-  avi_api 2 2 GET "" "api/network?page_size=200"
-  vip_uuid=$(echo ${response_body} | jq -c -r --arg arg "${vip_net_name}" '.results[] | select(.name == $arg) | .uuid')
-  [ -n "${vip_uuid}" ] && break
-  ((attempt_vip_net++))
-  if [ ${attempt_vip_net} -ge 30 ]; then
-    avi_api 2 2 GET "" "api/cloud/${cloud_uuid}/status"
-    log_notify "ERROR: Avi has no network named ${vip_net_name} after 10 minutes (cloud state: $(echo ${response_body} | jq -c -r '[.state, .reason] | join(" - ")'))"
-    exit 100
-  fi
-  log_only "waiting for Avi to discover the network ${vip_net_name} (attempt ${attempt_vip_net} of 30)"
-  sleep 20
-done
-avi_api 2 2 GET "" "api/ipamdnsproviderprofile?name=ipam-avi"
-if [ "$(echo ${response_body} | jq -c -r '.count // 0')" -gt 0 ]; then
-  ipam_uuid=$(echo ${response_body} | jq -c -r '.results[0].uuid')
-  if [ "$(echo ${response_body} | jq -c -r '.results[0].internal_profile.usable_networks[0].nw_ref // ""' | awk -F/ '{print $NF}')" != "${vip_uuid}" ]; then
-    # a failed run once created it with "/api/network/" (empty uuid): point it at the VIP network
-    log_notify "IPAM profile ipam-avi did not point at ${vip_net_name}, correcting it"
-    avi_api 2 2 PATCH "$(jq -n --arg ref "/api/network/${vip_uuid}" '{replace: {internal_profile: {usable_networks: [{nw_ref: $ref}]}}}')" "api/ipamdnsproviderprofile/${ipam_uuid}"
-  else
-    log_only "IPAM profile ipam-avi already exists, skipping creation"
-  fi
-else
-  avi_api 2 2 POST "$(jq -n --arg ref "/api/network/${vip_uuid}" '{name: "ipam-avi", type: "IPAMDNS_TYPE_INTERNAL", internal_profile: {usable_networks: [{nw_ref: $ref}]}}')" api/ipamdnsproviderprofile
-fi
-avi_api 2 2 PATCH '{"add": {"ipam_provider_ref": "/api/ipamdnsproviderprofile/?name=ipam-avi", "dns_provider_ref": "/api/ipamdnsproviderprofile/?name=dns-avi"}}' "api/cloud/${cloud_uuid}"
+# #
+# # IPAM profile + cloud ipam/dns refs
+# #
+# vip_net_name=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .display_name')
+# # the NSX cloud discovers its networks some time after the placement above; an empty uuid made the next calls build "/api/network/"
+# # (Avi accepted it for the IPAM profile and answered 405 to the network PATCH), so wait for the network and stop if it never shows up
+# attempt_vip_net=0
+# while true ; do
+#   avi_api 2 2 GET "" "api/network?page_size=200"
+#   vip_uuid=$(echo ${response_body} | jq -c -r --arg arg "${vip_net_name}" '.results[] | select(.name == $arg) | .uuid')
+#   [ -n "${vip_uuid}" ] && break
+#   ((attempt_vip_net++))
+#   if [ ${attempt_vip_net} -ge 30 ]; then
+#     avi_api 2 2 GET "" "api/cloud/${cloud_uuid}/status"
+#     log_notify "ERROR: Avi has no network named ${vip_net_name} after 10 minutes (cloud state: $(echo ${response_body} | jq -c -r '[.state, .reason] | join(" - ")'))"
+#     exit 100
+#   fi
+#   log_only "waiting for Avi to discover the network ${vip_net_name} (attempt ${attempt_vip_net} of 30)"
+#   sleep 20
+# done
+# avi_api 2 2 GET "" "api/ipamdnsproviderprofile?name=ipam-avi"
+# if [ "$(echo ${response_body} | jq -c -r '.count // 0')" -gt 0 ]; then
+#   ipam_uuid=$(echo ${response_body} | jq -c -r '.results[0].uuid')
+#   if [ "$(echo ${response_body} | jq -c -r '.results[0].internal_profile.usable_networks[0].nw_ref // ""' | awk -F/ '{print $NF}')" != "${vip_uuid}" ]; then
+#     # a failed run once created it with "/api/network/" (empty uuid): point it at the VIP network
+#     log_notify "IPAM profile ipam-avi did not point at ${vip_net_name}, correcting it"
+#     avi_api 2 2 PATCH "$(jq -n --arg ref "/api/network/${vip_uuid}" '{replace: {internal_profile: {usable_networks: [{nw_ref: $ref}]}}}')" "api/ipamdnsproviderprofile/${ipam_uuid}"
+#   else
+#     log_only "IPAM profile ipam-avi already exists, skipping creation"
+#   fi
+# else
+#   avi_api 2 2 POST "$(jq -n --arg ref "/api/network/${vip_uuid}" '{name: "ipam-avi", type: "IPAMDNS_TYPE_INTERNAL", internal_profile: {usable_networks: [{nw_ref: $ref}]}}')" api/ipamdnsproviderprofile
+# fi
+avi_api 2 2 PATCH '{"add": {"dns_provider_ref": "/api/ipamdnsproviderprofile/?name=dns-avi"}}' "api/cloud/${cloud_uuid}"
 
-#
-# network update - static VIP pool on the overlay segment
-#
-vip_cidr=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .avi_ipam_vip.cidr')
-vip_pool=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .avi_ipam_vip.pool')
-network_update_json=$(jq -n --arg addr "$(echo ${vip_cidr} | cut -d'/' -f1)" --arg mask "$(echo ${vip_cidr} | cut -d'/' -f2)" \
-  --arg begin "$(echo ${vip_pool} | cut -d'-' -f1)" --arg end "$(echo ${vip_pool} | cut -d'-' -f2)" \
-  '{add: {dhcp_enabled: true, exclude_discovered_subnets: true, configured_subnets: [{
-      prefix: {ip_addr: {addr: $addr, type: "V4"}, mask: $mask},
-      static_ip_ranges: [{type: "STATIC_IPS_FOR_VIP", range: {begin: {addr: $begin, type: "V4"}, end: {addr: $end, type: "V4"}}}]
-  }]}}')
-avi_api 2 2 PATCH "${network_update_json}" "api/network/${vip_uuid}"
+# #
+# # network update - static VIP pool on the overlay segment
+# #
+# vip_cidr=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .avi_ipam_vip.cidr')
+# vip_pool=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .avi_ipam_vip.pool')
+# network_update_json=$(jq -n --arg addr "$(echo ${vip_cidr} | cut -d'/' -f1)" --arg mask "$(echo ${vip_cidr} | cut -d'/' -f2)" \
+#   --arg begin "$(echo ${vip_pool} | cut -d'-' -f1)" --arg end "$(echo ${vip_pool} | cut -d'-' -f2)" \
+#   '{add: {dhcp_enabled: true, exclude_discovered_subnets: true, configured_subnets: [{
+#       prefix: {ip_addr: {addr: $addr, type: "V4"}, mask: $mask},
+#       static_ip_ranges: [{type: "STATIC_IPS_FOR_VIP", range: {begin: {addr: $begin, type: "V4"}, end: {addr: $end, type: "V4"}}}]
+#   }]}}')
+# avi_api 2 2 PATCH "${network_update_json}" "api/network/${vip_uuid}"
 
 #
 # Pulse cloud-services registration - optional, skipped entirely unless
@@ -524,10 +524,12 @@ fi
 #
 # DNS VsVip + DNS virtual service, then wait for it to come up
 #
-vsvip_json=$(jq -n --arg cloud "${cloud_url}" --arg fqdn "dns.${avi_subdomain}.${domain}" --arg ref "/api/network/${vip_uuid}" \
-  --arg addr "$(echo ${vip_cidr} | cut -d'/' -f1)" --arg mask "$(echo ${vip_cidr} | cut -d'/' -f2)" --arg vrf "/api/vrfcontext/?name=${t1_vip_name}" \
+# Static VIP (no IPAM profile on the cloud): the first address of the VIP pool, the one the gw's bind delegation (avi-dns-vs) points at
+dns_vip=$(echo ${nsx_segments_overlay} | jq -c -r '.[] | select(has("avi_ipam_vip")) | .avi_ipam_vip.pool' | cut -d'-' -f1)
+[ -n "${dns_vip}" ] || { log_notify "ERROR: no avi_ipam_vip pool in nsx_segments_overlay, cannot derive the static DNS VIP"; exit 100; }
+vsvip_json=$(jq -n --arg cloud "${cloud_url}" --arg fqdn "dns.${avi_subdomain}.${domain}" --arg addr "${dns_vip}" --arg vrf "/api/vrfcontext/?name=${t1_vip_name}" \
   '{cloud_ref: $cloud, dns_info: [{algorithm: "DNS_RECORD_RESPONSE_CONSISTENT_HASH", fqdn: $fqdn, ttl: 30, type: "DNS_RECORD_A"}],
-    name: "dns-VsVip", vip: [{auto_allocate_ip: true, ipam_network_subnet: {network_ref: $ref, subnet: {ip_addr: {addr: $addr, type: "V4"}, mask: $mask}}}],
+    name: "dns-VsVip", vip: [{auto_allocate_ip: false, ip_address: {addr: $addr, type: "V4"}}],
     vrf_context_ref: $vrf}')
 avi_lookup api/vsvip "dns-VsVip"
 if [ -n "${found_uuid}" ]; then
