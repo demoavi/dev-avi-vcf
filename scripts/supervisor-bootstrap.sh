@@ -1402,14 +1402,43 @@ open('${rendered_values_file}', 'w').write(text)
             fi
             if command -v skopeo >/dev/null 2>&1; then
               harbor_registry_project="registry"
-              project_check_code=$(curl -sk -o /dev/null -w "%{http_code}" -u "admin:${harbor_admin_password}" \
-                "https://${harbor_ip}/api/v2.0/projects/${harbor_registry_project}")
-              if [ "${project_check_code}" == "404" ]; then
-                curl -sk -u "admin:${harbor_admin_password}" -X POST "https://${harbor_ip}/api/v2.0/projects" \
-                  -H "Content-Type: application/json" \
-                  -d "$(jq -n --arg name "${harbor_registry_project}" '{project_name: $name, public: true}')" >/dev/null
+              # Harbor's core can answer minutes AFTER its LoadBalancer has an IP (sddc01 2026-12-13: the project check ran before the core
+              # was up, got something other than 404, the project was never created and all 7 pushes failed). So: wait until
+              # /api/v2.0/health is healthy, then make sure the project exists (200 = there, 404 = create it, anything else = not ready,
+              # ask again), then push each image with a retry.
+              harbor_push_ready="false"
+              for attempt_harbor_health in $(seq 1 30); do
+                if curl -sk -m 10 "https://${harbor_ip}/api/v2.0/health" | jq -e '[.components[]?.status] | (length > 0) and all(. == "healthy")' > /dev/null 2>&1; then
+                  harbor_push_ready="true"
+                  break
+                fi
+                [ $((attempt_harbor_health % 6)) -eq 0 ] && log_only "waiting for Harbor's /api/v2.0/health to be healthy (attempt ${attempt_harbor_health} of 30)"
+                sleep 10
+              done
+              if [ "${harbor_push_ready}" != "true" ]; then
+                log_notify "ERROR: Harbor's /api/v2.0/health is not healthy on ${harbor_ip} after 5 minutes - skipping the image preload (rerun 'vcf_bootstrap.sh <json> --only supervisor-bootstrap' once Harbor is up)"
+              else
+                harbor_push_ready="false"
+                for attempt_harbor_project in $(seq 1 24); do
+                  project_check_code=$(curl -sk -m 15 -o /dev/null -w "%{http_code}" -u "admin:${harbor_admin_password}" \
+                    "https://${harbor_ip}/api/v2.0/projects/${harbor_registry_project}")
+                  if [ "${project_check_code}" == "200" ]; then
+                    harbor_push_ready="true"
+                    break
+                  elif [ "${project_check_code}" == "404" ]; then
+                    # created now; the next pass checks it is really there
+                    curl -sk -m 30 -u "admin:${harbor_admin_password}" -X POST "https://${harbor_ip}/api/v2.0/projects" \
+                      -H "Content-Type: application/json" \
+                      -d "$(jq -n --arg name "${harbor_registry_project}" '{project_name: $name, public: true}')" > /dev/null
+                    sleep 2
+                  else
+                    log_only "Harbor project ${harbor_registry_project} check answered HTTP ${project_check_code} (not ready), retrying (attempt ${attempt_harbor_project} of 24)"
+                    sleep 10
+                  fi
+                done
+                [ "${harbor_push_ready}" == "true" ] || log_notify "ERROR: the Harbor project ${harbor_registry_project} could not be checked or created on ${harbor_ip} (last HTTP ${project_check_code}) - skipping the image preload"
               fi
-              echo "${harbor_images_json}" | jq -c -r .[] | while read -r image_file
+              [ "${harbor_push_ready}" == "true" ] && echo "${harbor_images_json}" | jq -c -r .[] | while read -r image_file
               do
                 image_path="/home/ubuntu/${image_file}"
                 if [ ! -f "${image_path}" ]; then
@@ -1425,11 +1454,21 @@ open('${rendered_values_file}', 'w').write(text)
                   image_tag="${image_name#*_}"
                   image_name="${image_name%%_*}"
                 fi
-                if skopeo copy --dest-tls-verify=false --dest-creds "admin:${harbor_admin_password}" \
-                    "oci-archive:${image_path}" "docker://${harbor_ip}/${harbor_registry_project}/${image_name}:${image_tag}"; then
+                # up to 3 attempts: Harbor can still be settling right after it became healthy
+                harbor_push_ok="false"
+                for attempt_harbor_push in 1 2 3; do
+                  if skopeo copy --dest-tls-verify=false --dest-creds "admin:${harbor_admin_password}" \
+                      "oci-archive:${image_path}" "docker://${harbor_ip}/${harbor_registry_project}/${image_name}:${image_tag}" < /dev/null; then
+                    harbor_push_ok="true"
+                    break
+                  fi
+                  log_only "push of ${image_file} to Harbor failed (attempt ${attempt_harbor_push} of 3), retrying in 15 seconds"
+                  sleep 15
+                done
+                if [ "${harbor_push_ok}" == "true" ]; then
                   log_notify "Pushed ${image_file} to Harbor as ${harbor_registry_project}/${image_name}:${image_tag} (pull via ${harbor_hostname}/${harbor_registry_project}/${image_name}:${image_tag})"
                 else
-                  log_notify "ERROR: failed to push ${image_file} to Harbor"
+                  log_notify "ERROR: failed to push ${image_file} to Harbor (3 attempts)"
                 fi
               done
             fi

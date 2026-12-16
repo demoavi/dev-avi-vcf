@@ -171,7 +171,7 @@ onboarding workflow of the reference script is dropped).
 ### 12. `supervisor-bootstrap.sh`
 Subscribes the vCenter content library, enables the Supervisor (1 or 3 control-plane VMs from `supervisor_control_plane_count`, NSX_VPC networking, vSAN storage policy, waits for
 RUNNING/READY plus an extra settle time), installs the Supervisor Services (Harbor, ArgoCD) and pushes the ISO-delivered
-images to Harbor (preload list in the CR; an entry with `enabled: false` is skipped, and a disabled Harbor also turns off the per-org
+images to Harbor (preload list in the CR; the push waits for `/api/v2.0/health` to be healthy (5 minutes at most), creates the public project `registry` when it is missing - any answer other than 200/404 counts as "not ready" and is asked again - and retries each push 3 times; before this, sddc01 lost all 7 pushes on 2026-12-13 because Harbor's core was not up yet when the project was checked; an entry with `enabled: false` is skipped, and a disabled Harbor also turns off the per-org
 Harbor users and the Harbor bookmark), and renders the Supervisor auth helper scripts and `harbor_rewrite_images.sh`.
 
 ### 13. `k8s-bootstrap.sh` (optional, soft-fail)
