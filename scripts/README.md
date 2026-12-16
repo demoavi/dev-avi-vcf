@@ -181,11 +181,11 @@ ClusterIssuer backed by the gw's Vault PKI (AppRole). Shared platform for Helm r
 
 ### 13b. `labweb-bootstrap.sh` (optional, soft-fail)
 `spec.sddc.k8s.labweb.enabled` (needs `sddc.k8s.enabled`; the other settings are in `variables.json`, block `labweb`): a demo web application on the shared k8s cluster. Namespace
-`labweb`, Deployment `labweb` with 2 replicas of `tacobayle/dev-lab-web:1.3` (spread over the nodes, readiness and liveness probes on `/` of port 80) and a Service of type
+`labweb`, Deployment `labweb` with 2 replicas of `tacobayle/dev-lab-web:1.4` (spread over the nodes, readiness and liveness probes on `/` of port 80) and a Service of type
 **NodePort** (30080), so it answers on `http://<any node ip>:30080/` (from the gw or through the WireGuard tunnels; no Avi virtual service, no AKO, no IPAM). The cluster does not use
-Harbor by itself: like `git-bootstrap.sh`, the phase checks (anonymous token) that Harbor has `registry/dev-lab-web:1.3`, makes every node trust Harbor's CA (`/home/ubuntu/harbor-ca.crt`,
+Harbor by itself: like `git-bootstrap.sh`, the phase checks (anonymous token) that Harbor has `registry/dev-lab-web:1.4`, makes every node trust Harbor's CA (`/home/ubuntu/harbor-ca.crt`,
 containerd restarted when the CA is new) and writes the Harbor reference into the Deployment; otherwise it uses the upstream image from Docker Hub with a warning. For the Harbor path the
-file `dev-lab-web_1.3.tar` has to be on the gw-tools ISO (`Iso` CR) **and** listed in the `images` of the Harbor entry of `vcenter.supervisor_services` (`supervisor-bootstrap.sh` pushes it). A rerun applies
+file `dev-lab-web_1.4.tar.gz` has to be on the gw-tools ISO (`Iso` CR) **and** listed in the `images` of the Harbor entry of `vcenter.supervisor_services` (`supervisor-bootstrap.sh` pushes it). A rerun applies
 the manifests again (a rollout only when something changed) and checks that every node answers `200` on the NodePort. On the sddc use case the reference `variables.sh` needs a line for each `labweb_*` variable
 (`labweb_enabled` unset = the phase skips).
 
