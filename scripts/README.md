@@ -29,7 +29,7 @@ Do not edit a phase script while it is executing (bash reads scripts incremental
 ```
 gw-accounts -> gw-org-api -> gw-blueprint-api -> vault-pki-bootstrap -> esxi-bootstrap -> vcf-installer-bootstrap
 -> vcfa-stabilize -> vcenter-bootstrap -> nsx-bootstrap -> avi-bootstrap -> nsx-project-vpc -> supervisor-bootstrap -> k8s-bootstrap
--> git-bootstrap -> vcfa_provider_bootstrap -> vcfa_tenant_bootstrap -> supervisor-blueprint-watcher
+-> labweb-bootstrap -> git-bootstrap -> vcfa_provider_bootstrap -> vcfa_tenant_bootstrap -> supervisor-blueprint-watcher
 ```
 
 ## Phases
@@ -178,6 +178,16 @@ Harbor users and the Harbor bookmark), and renders the Supervisor auth helper sc
 `spec.sddc.k8s.enabled`: one control-plane + N worker VMs from the Ubuntu cloud-image OVA (govc, static IPs,
 cloud-init), kubeadm, Antrea (NodePortLocal), Gateway API CRDs, AKO (Avi), local-path-provisioner, cert-manager and a
 ClusterIssuer backed by the gw's Vault PKI (AppRole). Shared platform for Helm releases.
+
+### 13b. `labweb-bootstrap.sh` (optional, soft-fail)
+`spec.sddc.k8s.labweb.enabled` (needs `sddc.k8s.enabled`; the other settings are in `variables.json`, block `labweb`): a demo web application on the shared k8s cluster. Namespace
+`labweb`, Deployment `labweb` with 2 replicas of `tacobayle/dev-lab-web:1.3` (spread over the nodes, readiness and liveness probes on `/` of port 80) and a Service of type
+**NodePort** (30080), so it answers on `http://<any node ip>:30080/` (from the gw or through the WireGuard tunnels; no Avi virtual service, no AKO, no IPAM). The cluster does not use
+Harbor by itself: like `git-bootstrap.sh`, the phase checks (anonymous token) that Harbor has `registry/dev-lab-web:1.3`, makes every node trust Harbor's CA (`/home/ubuntu/harbor-ca.crt`,
+containerd restarted when the CA is new) and writes the Harbor reference into the Deployment; otherwise it uses the upstream image from Docker Hub with a warning. For the Harbor path the
+file `dev-lab-web_1.3.tar` has to be on the gw-tools ISO (`Iso` CR) **and** listed in the `images` of the Harbor entry of `vcenter.supervisor_services` (`supervisor-bootstrap.sh` pushes it). A rerun applies
+the manifests again (a rollout only when something changed) and checks that every node answers `200` on the NodePort. On the sddc use case the reference `variables.sh` needs a line for each `labweb_*` variable
+(`labweb_enabled` unset = the phase skips).
 
 ### 14. `git-bootstrap.sh` (optional, soft-fail)
 `spec.sddc.k8s.git.enabled`: Gitea (Helm, from the gw-tools ISO; image from Harbor) on the shared cluster, exposed **without AKO and without an IPAM profile**
@@ -386,6 +396,7 @@ Every phase not named in the second table behaves identically in both.
 | 11 | `nsx-project-vpc` | same | same |
 | 12 | `supervisor-bootstrap` | same (message prefix `(vApp)`) | same (message prefix `(sddc)`) |
 | 13 | `k8s-bootstrap` | same | same |
+| 13b | `labweb-bootstrap` | same | same (needs the `labweb_*` variables in the reference `variables.sh`) |
 | 14 | `git-bootstrap` | same | same |
 | 15 | `vcfa_provider_bootstrap` | content-library items by `name` (already delivered by the gw ISO); files in `/home/<org>` | items by `ova_url` (downloaded); files in `/home/<org>` once the org has a gw account, else `/home/ubuntu/<org>` |
 | 16 | `vcfa_tenant_bootstrap` | files in `/home/<org>` | same as 15 for the folders |
@@ -419,7 +430,7 @@ Every phase not named in the second table behaves identically in both.
 | `vcfa_provider_bootstrap`, `vcfa_tenant_bootstrap` (per-org files) | Per-org Linux accounts exist (`gw-accounts`, both use cases): the rendered demo yamls (`<yaml_folder>/`), the GitOps manifests (`gitops/`) and the VKS kubeconfig (`.kube/`) go to `/home/<org>/` and are owned by the org account. | Same, now that `gw-accounts` runs here too. `org_home_dir` (functions.sh) returns `/home/<org>` whenever the account exists and only falls back to `/home/ubuntu/<org>/` (owned by `ubuntu`) when it does not. Blueprints are never written to disk in either kind: the tenant script substitutes `avi_subdomain`/`domain` in memory and uploads them through the API. |
 | `vcfa_tenant_cleaning.sh` (manual) | Without `--org` it takes the free orgs from `gw-org-api`. | Works the same once `gw-org-api` is enabled there (it needs `spec .gw.org_api`); without it only `--org <name>` has anything to work with. |
 | `vcenter-bootstrap` | After the vSAN alarms, with `vms.esx.dedicated_host` (names_esxi lists `<basename>-mgmt-esx05`): `dedicated-host-placement.sh --place` and `--install-cron`. | Only the vSAN alarms (the placement script exits at once outside the vApp). |
-| All other phases (`vault-pki-bootstrap`, `vcfa-stabilize`, `nsx-bootstrap`, `avi-bootstrap`, `nsx-project-vpc`, `supervisor-bootstrap`, `k8s-bootstrap`, `git-bootstrap`) | No branch on the kind. | Same code. They differ only through the values of `variables.sh` and the guard below. |
+| All other phases (`vault-pki-bootstrap`, `vcfa-stabilize`, `nsx-bootstrap`, `avi-bootstrap`, `nsx-project-vpc`, `supervisor-bootstrap`, `k8s-bootstrap`, `labweb-bootstrap`, `git-bootstrap`) | No branch on the kind. | Same code. They differ only through the values of `variables.sh` and the guard below. |
 
 Common to both: sourcing `functions.sh` aborts when `gw_accounts_secret` is empty or `null` (so the spec JSON must carry that
 key in the sddc use case too, as `gw-accounts` now runs there); the `vcfa-stabilize` and `vcfa_health_gate`

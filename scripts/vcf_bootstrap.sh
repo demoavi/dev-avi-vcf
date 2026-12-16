@@ -116,7 +116,7 @@ fi
 # finds them and fills the dropdown (the blueprint rewrite itself is gw-blueprint-api's runtime job, not a step).
 # vcfa-stabilize (soft-fail) runs right after vcf-installer-bootstrap: VCF Automation exists from then on and nothing talks to it
 # until vcfa_provider_bootstrap, whose first step is a health gate that waits for the platform to be calm again.
-phases="gw-accounts gw-org-api gw-blueprint-api vault-pki-bootstrap esxi-bootstrap vcf-installer-bootstrap vcfa-stabilize vcenter-bootstrap nsx-bootstrap avi-bootstrap nsx-project-vpc supervisor-bootstrap k8s-bootstrap git-bootstrap vcfa_provider_bootstrap vcfa_tenant_bootstrap supervisor-blueprint-watcher"
+phases="gw-accounts gw-org-api gw-blueprint-api vault-pki-bootstrap esxi-bootstrap vcf-installer-bootstrap vcfa-stabilize vcenter-bootstrap nsx-bootstrap avi-bootstrap nsx-project-vpc supervisor-bootstrap k8s-bootstrap labweb-bootstrap git-bootstrap vcfa_provider_bootstrap vcfa_tenant_bootstrap supervisor-blueprint-watcher"
 
 # stop_before_phase (CR sddc.stop_before_phase, "" = off) pauses an automatic run before that phase - e.g. while something that phase
 # needs is not ready yet. A typo would silently never stop, so every phase name given is checked before anything runs.
