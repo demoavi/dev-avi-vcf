@@ -3,7 +3,7 @@
 # Optional Git server (Gitea, helm) on the shared Kubernetes cluster built by k8s-bootstrap.sh - phase 2 of that
 # platform. Switch: spec.sddc.k8s.git.enabled in the CR (-> git_enabled; needs sddc.k8s.enabled). Everything else is in
 # variables.json's "git" block (-> git_* in variables.sh): chart version, namespace, FQDN prefix, volume size,
-# admin user, repo name, TLS secret and Gateway names.
+# admin user, repo name, TLS secret name (the Gateway name is not used any more).
 #
 # What it builds:
 #   - Gitea with the official chart: SQLite + in-memory cache/session (the chart's bundled postgresql-ha and
@@ -11,11 +11,14 @@
 #     SSH, no self-registration, sign-in required to view anything, every repo forced private, users and orgs private
 #     by default and the explore pages for users/organizations hidden. The chart's default admin password is replaced
 #     by this deployment's generic password.
-#   - exposure through AKO: a Gateway (class avi-lb) and an HTTPRoute for git.<avi subdomain>.<domain>
-#     (git.avi.vcf9.lab on the vApp, git.app.vcf9.lab on the SDDC): AKO builds the Avi virtual service and registers
-#     the name in Avi's DNS virtual service by itself. With the ClusterIssuer from k8s-bootstrap.sh (cert-manager +
-#     Vault PKI) the Gateway carries the annotation cert-manager.io/cluster-issuer, so cert-manager issues - and
-#     renews - the certificate of the HTTPS listener; without it the Gateway has an HTTP listener only (warning).
+#   - exposure WITHOUT AKO and without an IPAM profile: a NodePort Service (gitea-http-nodeport, git_nodeport, 30300), a cert-manager
+#     Certificate (the Secret git_tls_secret, ClusterIssuer from k8s-bootstrap.sh: cert-manager + Vault PKI; without the issuer
+#     the virtual service has an HTTP listener only, warning) and an Avi virtual service built through the Avi API: git-vsvip on the
+#     static VIP git_vip (default: the second address of the VIP pool, the first one is the DNS virtual service) carrying
+#     git.<avi subdomain>.<domain> (git.avi.vcf9.lab on the vApp, git.app.vcf9.lab on the SDDC; Avi's DNS virtual service answers it),
+#     git-pool = the nodes' NodePort (System-TCP monitor), git-vs on 80 and 443 (TLS ends at Avi, certificate git-cert imported from
+#     the Secret, updated again by a rerun - a renewal is not pushed to Avi by itself). Why not AKO: the Gateway "addresses" field is
+#     only a preferred IP, still taken from the IPAM profile of the cloud (tested 2026-12-16: "No suitable network found").
 #   - tenancy: one Gitea user per VCF-A org (same name and the same derived password as that org's other accounts),
 #     private, owning ONE private repo <org>/<git_repo_name> (initialised, so the web UI can commit at once). No
 #     shared organization, so nothing lists another org; a final check logs in as the first org and verifies it
@@ -62,9 +65,15 @@ helm_k() { helm --kubeconfig "${kubeconfig}" "$@"; }
 [ -s "${kubeconfig}" ] || git_fail "no kubeconfig ${kubeconfig} (did k8s-bootstrap.sh complete?)"
 kc get nodes > /dev/null 2>&1 || git_fail "the Kubernetes cluster ${k8s_cluster_name} does not answer"
 kc get storageclass local-path > /dev/null 2>&1 || git_fail "no default StorageClass on ${k8s_cluster_name} (k8s-bootstrap.sh installs local-path)"
-kc get gatewayclass avi-lb > /dev/null 2>&1 || git_fail "no GatewayClass avi-lb on ${k8s_cluster_name} (AKO not installed?)"
+# AKO is not used any more (the Avi VS is built through the API below): no GatewayClass check
+# kc get gatewayclass avi-lb > /dev/null 2>&1 || git_fail "no GatewayClass avi-lb on ${k8s_cluster_name} (AKO not installed?)"
 
 git_fqdn="${git_fqdn_prefix}.${avi_subdomain}.${domain}"
+# Static VIP of the Git virtual service (no IPAM profile, no AKO): git_vip if the variables set it, else the second address of the
+# Avi VIP pool (the first one is the DNS virtual service, avi-bootstrap.sh). NodePort of the Service the Avi pool points at.
+git_vip="${git_vip:-$(echo "${nsx_segments_overlay}" | jq -r '[.[] | select(has("avi_ipam_vip"))][0].avi_ipam_vip.pool // empty' | cut -d- -f1 | awk -F. 'NF == 4 {printf "%s.%s.%s.%d", $1, $2, $3, $4 + 1}')}"
+[ -n "${git_vip}" ] || git_fail "no static VIP for the Git virtual service (git_vip is not set and nsx_segments_overlay has no avi_ipam_vip pool)"
+git_nodeport="${git_nodeport:-30300}"
 tls_enabled="false"
 kc get clusterissuer "${k8s_cluster_issuer}" > /dev/null 2>&1 && tls_enabled="true"
 [ "${tls_enabled}" == "true" ] || log_notify "WARNING: git-bootstrap: no ClusterIssuer ${k8s_cluster_issuer} (Vault not available when the cluster was built): ${git_fqdn} will be HTTP only"
@@ -161,77 +170,173 @@ rm -f "${values_file}"
 kc -n "${git_namespace}" rollout status deployment/gitea --timeout=300s > /dev/null 2>&1 || git_fail "the Gitea deployment is not ready (kubectl --kubeconfig ${kubeconfig} -n ${git_namespace} get pods)"
 
 #
-# Exposure: Gateway + HTTPRoute through AKO. The cert-manager annotation on the Gateway makes cert-manager issue the
-# Secret named in the HTTPS listener's certificateRefs; AKO uses it once it exists.
+# Exposure WITHOUT AKO and WITHOUT an IPAM profile: a NodePort Service for the Gitea pods, a cert-manager Certificate, and an Avi virtual
+# service built through the Avi API on a static VIP (git_vip) whose pool is the nodes' NodePort. AKO's Gateway "addresses" field is only a
+# preferred IP, still allocated by the IPAM profile of the cloud, so the Gateway + HTTPRoute below are not used any more.
 #
-if [ "${tls_enabled}" == "true" ]; then
-  gateway_annotations="  annotations:
-    cert-manager.io/cluster-issuer: ${k8s_cluster_issuer}"
-  https_listener="    - name: https
-      protocol: HTTPS
-      port: 443
-      hostname: ${git_fqdn}
-      tls:
-        mode: Terminate
-        certificateRefs:
-          - kind: Secret
-            group: \"\"
-            name: ${git_tls_secret}"
-else
-  gateway_annotations=""
-  https_listener=""
-fi
-kc apply -f - > "${k8s_dir}/gitea-gateway.log" 2>&1 <<GATEWAY_EOF || git_fail "creating the Gateway/HTTPRoute failed (log: ${k8s_dir}/gitea-gateway.log)"
-apiVersion: gateway.networking.k8s.io/v1beta1
-kind: Gateway
+kc apply -f - > "${k8s_dir}/gitea-nodeport.log" 2>&1 <<NODEPORT_EOF || git_fail "creating the NodePort Service failed (log: ${k8s_dir}/gitea-nodeport.log)"
+apiVersion: v1
+kind: Service
 metadata:
-  name: ${git_gateway_name}
+  name: gitea-http-nodeport
   namespace: ${git_namespace}
-${gateway_annotations}
 spec:
-  gatewayClassName: avi-lb
-  listeners:
-${https_listener}
+  type: NodePort
+  selector:
+    app.kubernetes.io/instance: gitea
+    app.kubernetes.io/name: gitea
+  ports:
     - name: http
-      protocol: HTTP
-      port: 80
-      hostname: ${git_fqdn}
----
-apiVersion: gateway.networking.k8s.io/v1beta1
-kind: HTTPRoute
+      port: 3000
+      targetPort: 3000
+      nodePort: ${git_nodeport}
+NODEPORT_EOF
+if [ "${tls_enabled}" == "true" ]; then
+  # what the Gateway's cert-manager annotation used to ask for: the Secret ${git_tls_secret} for git_fqdn
+  kc apply -f - > "${k8s_dir}/gitea-certificate.log" 2>&1 <<CERT_EOF || git_fail "creating the Certificate failed (log: ${k8s_dir}/gitea-certificate.log)"
+apiVersion: cert-manager.io/v1
+kind: Certificate
 metadata:
-  name: gitea
+  name: ${git_tls_secret}
   namespace: ${git_namespace}
 spec:
-  parentRefs:
-    - name: ${git_gateway_name}
-  hostnames:
+  secretName: ${git_tls_secret}
+  dnsNames:
     - ${git_fqdn}
-  rules:
-    - matches:
-        - path:
-            type: PathPrefix
-            value: /
-      backendRefs:
-        - name: gitea-http
-          port: 3000
-GATEWAY_EOF
-git_vip=""
-for attempt in $(seq 1 60); do
-  git_vip=$(kc -n "${git_namespace}" get gateway "${git_gateway_name}" -o jsonpath='{.status.addresses[0].value}' 2> /dev/null)
-  [ -n "${git_vip}" ] && break
-  sleep 10
-done
-[ -n "${git_vip}" ] || git_fail "the Gateway ${git_gateway_name} got no address from AKO/Avi (kubectl --kubeconfig ${kubeconfig} -n ${git_namespace} describe gateway ${git_gateway_name})"
+  issuerRef:
+    name: ${k8s_cluster_issuer}
+    kind: ClusterIssuer
+CERT_EOF
+fi
+
+# --- no longer used: Gateway + HTTPRoute through AKO (kept for reference) ---
+# #
+# # Exposure: Gateway + HTTPRoute through AKO. The cert-manager annotation on the Gateway makes cert-manager issue the
+# # Secret named in the HTTPS listener's certificateRefs; AKO uses it once it exists.
+# #
+# if [ "${tls_enabled}" == "true" ]; then
+#   gateway_annotations="  annotations:
+#     cert-manager.io/cluster-issuer: ${k8s_cluster_issuer}"
+#   https_listener="    - name: https
+#       protocol: HTTPS
+#       port: 443
+#       hostname: ${git_fqdn}
+#       tls:
+#         mode: Terminate
+#         certificateRefs:
+#           - kind: Secret
+#             group: \"\"
+#             name: ${git_tls_secret}"
+# else
+#   gateway_annotations=""
+#   https_listener=""
+# fi
+# kc apply -f - > "${k8s_dir}/gitea-gateway.log" 2>&1 <<GATEWAY_EOF || git_fail "creating the Gateway/HTTPRoute failed (log: ${k8s_dir}/gitea-gateway.log)"
+# apiVersion: gateway.networking.k8s.io/v1beta1
+# kind: Gateway
+# metadata:
+#   name: ${git_gateway_name}
+#   namespace: ${git_namespace}
+# ${gateway_annotations}
+# spec:
+#   gatewayClassName: avi-lb
+#   listeners:
+# ${https_listener}
+#     - name: http
+#       protocol: HTTP
+#       port: 80
+#       hostname: ${git_fqdn}
+# ---
+# apiVersion: gateway.networking.k8s.io/v1beta1
+# kind: HTTPRoute
+# metadata:
+#   name: gitea
+#   namespace: ${git_namespace}
+# spec:
+#   parentRefs:
+#     - name: ${git_gateway_name}
+#   hostnames:
+#     - ${git_fqdn}
+#   rules:
+#     - matches:
+#         - path:
+#             type: PathPrefix
+#             value: /
+#       backendRefs:
+#         - name: gitea-http
+#           port: 3000
+# GATEWAY_EOF
+# git_vip=""
+# for attempt in $(seq 1 60); do
+#   git_vip=$(kc -n "${git_namespace}" get gateway "${git_gateway_name}" -o jsonpath='{.status.addresses[0].value}' 2> /dev/null)
+#   [ -n "${git_vip}" ] && break
+#   sleep 10
+# done
+# [ -n "${git_vip}" ] || git_fail "the Gateway ${git_gateway_name} got no address from AKO/Avi (kubectl --kubeconfig ${kubeconfig} -n ${git_namespace} describe gateway ${git_gateway_name})"
+
 if [ "${tls_enabled}" == "true" ]; then
   kc -n "${git_namespace}" wait --for=condition=Ready "certificate/${git_tls_secret}" --timeout=300s > /dev/null 2>&1 \
     || git_fail "the certificate ${git_tls_secret} is not Ready (kubectl --kubeconfig ${kubeconfig} -n ${git_namespace} describe certificate ${git_tls_secret})"
-  # AKO checks the HTTPS listener's Secret when it first sees the Gateway - a moment before cert-manager has issued it
-  # ("Secret specified in CertificateRef does not exist") - and does not look again when the Secret appears: the
-  # HTTPS listener then answers 404 until the Gateway changes. An annotation change is such a change (live-tested).
-  kc -n "${git_namespace}" annotate gateway "${git_gateway_name}" "ako-retrigger=$(date +%s)" --overwrite > /dev/null 2>&1 \
-    || git_fail "unable to re-trigger AKO on the Gateway ${git_gateway_name}"
 fi
+
+# (AKO retrigger of the Gateway: not needed, there is no Gateway)
+#   # AKO checks the HTTPS listener's Secret when it first sees the Gateway - a moment before cert-manager has issued it
+#   # ("Secret specified in CertificateRef does not exist") - and does not look again when the Secret appears: the
+#   # HTTPS listener then answers 404 until the Gateway changes. An annotation change is such a change (live-tested).
+#   kc -n "${git_namespace}" annotate gateway "${git_gateway_name}" "ako-retrigger=$(date +%s)" --overwrite > /dev/null 2>&1 \
+#     || git_fail "unable to re-trigger AKO on the Gateway ${git_gateway_name}"
+
+# Avi virtual service, through the API: certificate (from the cert-manager Secret), VsVip with the static VIP and the DNS name (Avi's DNS
+# virtual service answers it), pool = the nodes' NodePort, VS on 80 (and 443 with TLS). Every object is created or updated, so a rerun
+# also puts a renewed certificate into Avi. Runs in a subshell: avi_login/avi_api exit the process on failure.
+avi_publish_git() (
+  avi_login
+  avi_find() { avi_api 2 2 GET "" "api/$1?name=$2"; found_uuid=$(echo "${response_body}" | jq -r '.results[0].uuid // empty'); }
+  avi_upsert() { # endpoint name body -> object_url
+    avi_find "$1" "$2"
+    if [ -n "${found_uuid}" ]; then avi_api 2 2 PUT "$3" "api/$1/${found_uuid}"; else avi_api 2 2 POST "$3" "api/$1"; fi
+    object_url=$(echo "${response_body}" | jq -r '.url // empty' | cut -d'#' -f1)
+    [ -n "${object_url}" ] || { echo "no url in the answer for $1 $2"; exit 1; }
+  }
+  avi_api 2 2 GET "" api/cloud
+  cloud_url=$(echo "${response_body}" | jq -r '[.results[] | select(.vtype == "CLOUD_NSXT") | .url][0] // empty')
+  [ -n "${cloud_url}" ] || { echo "no NSX cloud on the Avi controller"; exit 1; }
+  vrf="/api/vrfcontext/?name=$(echo "${nsx_segments_overlay}" | jq -r '[.[] | select(has("avi_ipam_vip"))][0].tier1')"
+  if [ "${tls_enabled}" == "true" ]; then
+    cert_dir=$(mktemp -d); chmod 700 "${cert_dir}"
+    kc -n "${git_namespace}" get secret "${git_tls_secret}" -o jsonpath='{.data.tls\.crt}' | base64 -d > "${cert_dir}/tls.crt"
+    kc -n "${git_namespace}" get secret "${git_tls_secret}" -o jsonpath='{.data.tls\.key}' | base64 -d > "${cert_dir}/tls.key"
+    avi_upsert sslkeyandcertificate git-cert "$(jq -n --rawfile c "${cert_dir}/tls.crt" --rawfile k "${cert_dir}/tls.key" '{name: "git-cert", type: "SSL_CERTIFICATE_TYPE_VIRTUALSERVICE", certificate: {certificate: $c}, key: $k}')"
+    rm -rf "${cert_dir}"
+    cert_url="${object_url}"
+  fi
+  avi_upsert vsvip git-vsvip "$(jq -n --arg c "${cloud_url}" --arg f "${git_fqdn}" --arg ip "${git_vip}" --arg vrf "${vrf}" \
+    '{name: "git-vsvip", cloud_ref: $c, vrf_context_ref: $vrf, dns_info: [{fqdn: $f, ttl: 30, type: "DNS_RECORD_A"}], vip: [{auto_allocate_ip: false, ip_address: {addr: $ip, type: "V4"}}]}')"
+  vsvip_url="${object_url}"
+  servers=$(kc get nodes -o json | jq -c '[.items[].status.addresses[] | select(.type == "InternalIP") | {ip: {addr: .address, type: "V4"}}]')
+  avi_upsert pool git-pool "$(jq -n --arg c "${cloud_url}" --arg vrf "${vrf}" --argjson s "${servers}" --argjson port "${git_nodeport}" \
+    '{name: "git-pool", cloud_ref: $c, vrf_ref: $vrf, default_server_port: $port, health_monitor_refs: ["/api/healthmonitor/?name=System-TCP"], servers: $s}')"
+  pool_url="${object_url}"
+  if [ "${tls_enabled}" == "true" ]; then
+    vs_body=$(jq -n --arg c "${cloud_url}" --arg v "${vsvip_url}" --arg p "${pool_url}" --arg cert "${cert_url}" \
+      '{name: "git-vs", cloud_ref: $c, vsvip_ref: $v, pool_ref: $p, application_profile_ref: "/api/applicationprofile/?name=System-Secure-HTTP", network_profile_ref: "/api/networkprofile/?name=System-TCP-Proxy",
+        ssl_profile_ref: "/api/sslprofile/?name=System-Standard", ssl_key_and_certificate_refs: [$cert], services: [{port: 80, enable_ssl: false}, {port: 443, enable_ssl: true}]}')
+  else
+    vs_body=$(jq -n --arg c "${cloud_url}" --arg v "${vsvip_url}" --arg p "${pool_url}" \
+      '{name: "git-vs", cloud_ref: $c, vsvip_ref: $v, pool_ref: $p, application_profile_ref: "/api/applicationprofile/?name=System-HTTP", network_profile_ref: "/api/networkprofile/?name=System-TCP-Proxy", services: [{port: 80, enable_ssl: false}]}')
+  fi
+  avi_upsert virtualservice git-vs "${vs_body}"
+  vs_uuid=$(echo "${object_url}" | awk -F/ '{print $NF}')
+  for attempt in $(seq 1 30); do
+    avi_api 2 2 GET "" "api/virtualservice-inventory/${vs_uuid}"
+    [ "$(echo "${response_body}" | jq -r '.runtime.oper_status.state // empty')" == "OPER_UP" ] && { echo "git-vs is OPER_UP on ${git_vip}"; exit 0; }
+    sleep 10
+  done
+  echo "git-vs is not OPER_UP after 5 minutes: $(echo "${response_body}" | jq -c '.runtime.oper_status')"
+  exit 1
+)
+avi_publish_git > "${k8s_dir}/gitea-avi.log" 2>&1 || git_fail "building the Avi virtual service git-vs (VIP ${git_vip}) failed (log: ${k8s_dir}/gitea-avi.log, last line: $(tail -1 "${k8s_dir}/gitea-avi.log" | cut -c1-200))"
+log_notify "Avi virtual service git-vs: ${git_fqdn} -> ${git_vip} (static VIP, pool = the nodes' NodePort ${git_nodeport})"
 
 # Gitea answers through the Avi VIP (-k: the chain is checked separately below)
 gitea_curl() { curl -sk -m 20 --resolve "${git_fqdn}:443:${git_vip}" --resolve "${git_fqdn}:80:${git_vip}" "$@"; }
