@@ -922,6 +922,13 @@ do
     fi
 
     #
+    # The org's Service Engines (in its VPC, on the "_services" subnet) must reach pool members outside the VPC, for example the nodes of
+    # the shared Kubernetes cluster: an NSX external address + a SNAT rule for that subnet (functions.sh, idempotent, soft-fail; only with
+    # the shared cluster enabled, se_egress_nat=false turns it off). Needs the VPC, so it comes right after the NSX Project is confirmed.
+    #
+    org_se_egress_snat "${org_name}" "${org_uuid}" || true
+
+    #
     # Avi / Load Balancing regional setting - not present anywhere in the
     # original script; found only via the VCFA UI's own network calls.
     # Optional per-org via enable_avi (defaults to true) - set to false to

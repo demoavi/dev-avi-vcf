@@ -201,7 +201,13 @@ and one private repo per org, then verifies one org cannot see another's repo.
 ### 15. `vcfa_provider_bootstrap.sh`
 VCF Automation **provider-portal** half (provider bearer token): regions, external IP spaces, provider gateways,
 shared content libraries and their OVA items, then a per-org loop (see recap). Everything the tenant script needs
-already exists on exit. No-op if `spec.sddc.vcf_a` is unset. Starts with a **health gate** (`vcfa_health_gate`): it waits for 5
+already exists on exit. No-op if `spec.sddc.vcf_a` is unset.
+
+**SE egress NAT** (`org_se_egress_snat` in `functions.sh`, called per org right after the NSX Project is confirmed, also for orgs that already exist; soft-fail, idempotent; only with `sddc.k8s.enabled`, `se_egress_nat=false` turns it off).
+The org's Service Engines sit in its VPC on the `_services` subnet (DHCP gives them a default route to the VPC gateway, so no Avi route is needed), but the VPC's default SNAT rule only covers the private block of the VKS nodes: a pool member outside the VPC (a node of the shared cluster, `<node ip>:30080`)
+could not answer. Two NSX writes per VPC under the fixed id `se-services-snat`: an EXTERNAL address allocated by NSX (`ip-address-allocations`, `allocation_size: 1`; NSX picks it from the VPC's external space(s), nothing is pinned because there is one `/24` ip_space per 16 orgs at 16 IPs per org) and the USER SNAT rule
+`nat/USER/nat-rules` from the CIDR of the VPC's `_services` subnet (read, not assumed) to that address. NSX refuses the VPC's own system SNAT address in a rule, hence the second one. An existing allocation or rule is read back and kept. One address per VPC comes out of the same `ips_per_org` budget as the Avi VIPs.
+The allocation and the rule are expected to go with the VPC when an org is deleted (nothing removes them by hand; not verified on a real org delete yet - check that the `ip_space` usage goes back down). Starts with a **health gate** (`vcfa_health_gate`): it waits for 5
 consecutive answers of the VCF-A gateway in under 3 s (`vcfa_gate_good`, `vcfa_gate_limit_sec`, `vcfa_gate_max_wait_sec` 900,
 `vcfa_health_gate=false` to skip) and then goes on even if the platform never calmed down.
 

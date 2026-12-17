@@ -657,3 +657,87 @@ if [ -z "${VCFA_KEEP_DELETED:-}" ]; then
   fi
   unset _deleted_orgs _deleted_json _org
 fi
+
+# SE egress NAT of one org's VPC (vcfa_provider_bootstrap.sh, after the org's NSX Project exists). The Service Engines of an org sit in
+# its VPC, on the "_services" subnet (a private /24, DHCP gives them a default route to the VPC gateway); a pool member OUTSIDE the VPC
+# (a node of the shared Kubernetes cluster, for example) is reachable only when the SE's source address is translated on the way out:
+# the VPC's default SNAT rule covers the private IP block (172.30.0.0/16) of the VKS nodes, not "_services". Two NSX writes per VPC, both
+# idempotent (fixed ids, the same ones used by hand on 2026-12-17):
+#   1. an EXTERNAL address of the VPC: ip-address-allocations/se-services-snat with allocation_size 1 - NSX picks it from the external
+#      space(s) of the VPC (there can be several /24 ip_spaces, so no address is pinned); an existing allocation is read back;
+#   2. the USER SNAT rule nat/USER/nat-rules/se-services-snat: source = the CIDR of the VPC's "_services" subnet, translated = that address.
+# NSX refuses the VPC's own system SNAT address in a rule, hence the second address. One address per VPC is taken out of the external
+# spaces (the ips_per_org budget). Nothing to clean up: the allocation and the rule go with the VPC. Soft-fail (returns 1 after a WARNING).
+# Switches: only when the shared Kubernetes cluster is enabled (k8s_enabled); se_egress_nat=false turns it off.
+# $1 org name (log only), $2 NSX project id (the org's uuid).
+org_se_egress_snat() {
+  local org=$1 project=$2 nsx="https://${ip_nsx_vip}/policy/api/v1" cfg vpc_id vpc_ids subnet_cidr alloc_ip rule_json current n rc=0
+  [ "${se_egress_nat:-true}" == "false" ] && return 0
+  [ "${k8s_enabled:-false}" == "true" ] || return 0
+  local base="${nsx}/orgs/default/projects/${project}/vpcs"
+  _nsxp() { # method path [body] -> body in _nsxp_body, status in _nsxp_code
+    local out
+    out=$(curl -sk -m 30 -K <(printf 'user = "admin:%s"\n' "${generic_password}") -X "$1" -H 'Content-Type: application/json' \
+      ${3:+-d "$3"} -w '\n%{http_code}' "${base}${2}")
+    _nsxp_code=$(tail -n1 <<< "${out}"); _nsxp_body=$(sed '$ d' <<< "${out}")
+  }
+  _nsxp GET ""
+  vpc_ids=$(echo "${_nsxp_body}" | jq -r '.results[]?.id' 2>/dev/null)
+  if [ -z "${vpc_ids}" ]; then
+    log_notify "WARNING: SE egress NAT for ${org}: no VPC found in the NSX project ${project} (HTTP ${_nsxp_code})"
+    unset -f _nsxp; return 1
+  fi
+  for vpc_id in ${vpc_ids}; do
+    # the "_services" subnet is made by the system right after the VPC; wait up to 2 minutes for it
+    subnet_cidr=""
+    for n in $(seq 1 12); do
+      _nsxp GET "/${vpc_id}/subnets/_services"
+      subnet_cidr=$(echo "${_nsxp_body}" | jq -r '.ip_addresses[0] // empty' 2>/dev/null)
+      [ -n "${subnet_cidr}" ] && break
+      sleep 10
+    done
+    if [ -z "${subnet_cidr}" ]; then
+      log_notify "WARNING: SE egress NAT for ${org}: VPC ${vpc_id} has no _services subnet after 2 minutes (HTTP ${_nsxp_code}), skipped"
+      rc=1; continue
+    fi
+    # 1. the external address (keep an existing one: the rule and the pool members' return path depend on it)
+    _nsxp GET "/${vpc_id}/ip-address-allocations/se-services-snat"
+    alloc_ip=$(echo "${_nsxp_body}" | jq -r '.allocation_ips // empty' 2>/dev/null)
+    if [ -z "${alloc_ip}" ]; then
+      _nsxp PUT "/${vpc_id}/ip-address-allocations/se-services-snat" \
+        '{"resource_type":"VpcIpAddressAllocation","display_name":"se-services-snat","ip_address_type":"IPV4","ip_address_block_visibility":"EXTERNAL","allocation_size":1}'
+      if [[ ${_nsxp_code} != 2* ]]; then
+        log_notify "WARNING: SE egress NAT for ${org}: allocating an external address in VPC ${vpc_id} failed (HTTP ${_nsxp_code}: $(echo "${_nsxp_body}" | jq -r '.error_message // empty' 2>/dev/null | cut -c1-200))"
+        rc=1; continue
+      fi
+      for n in $(seq 1 10); do
+        _nsxp GET "/${vpc_id}/ip-address-allocations/se-services-snat"
+        alloc_ip=$(echo "${_nsxp_body}" | jq -r '.allocation_ips // empty' 2>/dev/null)
+        [ -n "${alloc_ip}" ] && break
+        sleep 3
+      done
+      if [ -z "${alloc_ip}" ]; then
+        log_notify "WARNING: SE egress NAT for ${org}: the allocation se-services-snat of VPC ${vpc_id} has no address after 30 seconds"
+        rc=1; continue
+      fi
+    fi
+    # 2. the SNAT rule (written only when missing or different)
+    _nsxp GET "/${vpc_id}/nat/USER/nat-rules/se-services-snat"
+    current=$(echo "${_nsxp_body}" | jq -r 'select(.action == "SNAT" and .enabled == true) | "\(.source_network) \(.translated_network)"' 2>/dev/null)
+    if [ "${current}" == "${subnet_cidr} ${alloc_ip}" ]; then
+      log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: SE egress NAT for ${org} (VPC ${vpc_id}) already in place: ${subnet_cidr} -> ${alloc_ip}" "${log_file}" "" ""
+      continue
+    fi
+    rule_json=$(jq -n --arg s "${subnet_cidr}" --arg t "${alloc_ip}" \
+      '{resource_type: "PolicyVpcNatRule", display_name: "se-services-snat", action: "SNAT", source_network: $s, translated_network: $t,
+        enabled: true, logging: false, firewall_match: "MATCH_INTERNAL_ADDRESS", sequence_number: 100}')
+    _nsxp PUT "/${vpc_id}/nat/USER/nat-rules/se-services-snat" "${rule_json}"
+    if [[ ${_nsxp_code} != 2* ]]; then
+      log_notify "WARNING: SE egress NAT for ${org}: creating the SNAT rule in VPC ${vpc_id} failed (HTTP ${_nsxp_code}: $(echo "${_nsxp_body}" | jq -r '.error_message // empty' 2>/dev/null | cut -c1-200))"
+      rc=1; continue
+    fi
+    log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: SE egress NAT for ${org} (VPC ${vpc_id}): SNAT ${subnet_cidr} -> ${alloc_ip} (external address allocated by NSX)" "${log_file}" "" ""
+  done
+  unset -f _nsxp
+  return ${rc}
+}
