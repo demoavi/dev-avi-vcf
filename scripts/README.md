@@ -188,7 +188,7 @@ containerd restarted when the CA is new) and writes the Harbor reference into th
 file `dev-lab-web_1.4.tar.gz` has to be on the gw-tools ISO (`Iso` CR) **and** listed in the `images` of the Harbor entry of `vcenter.supervisor_services` (`supervisor-bootstrap.sh` pushes it). A rerun applies
 the manifests again (a rollout only when something changed) and checks that every node answers `200` on the NodePort. On the sddc use case the reference `variables.sh` needs a line for each `labweb_*` variable
 (`labweb_enabled` unset = the phase skips).
-The same switch also puts the application in each org's VKS cluster, see `vcfa_tenant_bootstrap.sh` (phase 16).
+(`vcfa_tenant_bootstrap.sh` has a block that put the same application in each org's VKS cluster; it is commented out, see phase 16.)
 
 ### 14. `git-bootstrap.sh` (optional, soft-fail)
 `spec.sddc.k8s.git.enabled`: Gitea (Helm, from the gw-tools ISO; image from Harbor) on the shared cluster, exposed **without AKO and without an IPAM profile**
@@ -210,13 +210,13 @@ VCF Automation **org-portal** half (org-scoped OAuth token obtained by jwt-beare
 namespaces, Vault integration, VKS clusters, ArgoCD, blueprints, and the per-org vCenter / Avi / NSX / Harbor
 accounts (see recap).
 The VKS clusters are created and finished **one org at a time** (create, wait for Available, kubeconfig, pod security,
-`cert01`, ArgoCD, labweb, then the next org), because 16 clusters bootstrapping together overloaded the single-node VCF Automation
+`cert01`, ArgoCD, then the next org), because 16 clusters bootstrapping together overloaded the single-node VCF Automation
 and the Supervisor. A "calm gate" waits before each new cluster until the provider API and the Supervisor API answer fast
 (`vks_calm_limit_sec` 3, `vks_calm_max_wait_sec` 600, `vks_calm_gate=false` to disable); a catch-up pass at the end retries any
 cluster that was not Available the first time. `vks_sequential=false` restores the old create-all-then-wait behaviour;
 `vks_pause_between_orgs_sec` (default 20) spaces the orgs. These are environment variables of the script.
 
-**labweb in each VKS cluster** (same switch as phase 13b, `sddc.k8s.labweb.enabled` -> `labweb_enabled`; soft-fail, after the ArgoCD step of each org): namespace `labweb`
+**labweb in each VKS cluster - DISABLED** (the block is commented out in `vcfa_tenant_bootstrap.sh` since 2026-12-17; what follows describes it for when it is switched back on) (same switch as phase 13b, `sddc.k8s.labweb.enabled` -> `labweb_enabled`; soft-fail, after the ArgoCD step of each org): namespace `labweb`
 (Pod Security `baseline`, because the VKS clusters enforce `restricted` and the image runs as root on port 80), Deployment `labweb` (`labweb_replicas` replicas, probes on the health path) and a Service of
 type **NodePort** (`labweb_nodeport`, 30080). The nodes are on the org's private VPC subnet: the application answers on `http://<node ip>:30080/` from inside that VPC only (no Avi virtual service). Image: like ArgoCD's,
 Harbor when the gw finds `<harbor>/registry/dev-lab-web:1.4` there (anonymous token + manifest check), else the upstream image from Docker Hub with a warning. A VKS cluster does not use Harbor by itself: it trusts Harbor's CA only

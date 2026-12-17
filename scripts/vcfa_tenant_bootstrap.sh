@@ -580,120 +580,121 @@ ARGOCD_GATEWAY_EOF
             # not trusted...), the Deployment is switched to the upstream image. Not fatal: a failure is logged and the org's setup
             # carries on. NodePort only: the nodes are on the org's private VPC subnet, no Avi virtual service.
             #
-            if [ "${labweb_enabled}" == "true" ]; then
-              labweb_fail() {
-                log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: ERROR: labweb for ${org_name}'s VKS cluster ${vks_name}: $1 - continuing without it" "${log_file}" "${slack_webhook}" "${google_webhook}"
-              }
-              labweb_kc() { kubectl --kubeconfig="${vks_kubeconfig}" "$@"; }
-              for labweb_once in once; do
-                labweb_img_base="$(basename "${labweb_image_file}" .tar.gz)"; labweb_img_base="$(basename "${labweb_img_base}" .tar)"
-                labweb_img_name="${labweb_img_base%%_*}"; labweb_img_tag="${labweb_img_base#*_}"
-                labweb_harbor_host="harbor.${avi_subdomain}.${domain}"
-                labweb_harbor_ca="/home/ubuntu/harbor-ca.crt"
-                labweb_image="${labweb_upstream_image}"
-                labweb_from_harbor="false"
-                labweb_why=""
-                if [ "${labweb_img_name}" == "${labweb_img_base}" ]; then
-                  labweb_why="labweb_image_file ${labweb_image_file} does not follow <name>_<tag>.tar"
-                elif [ ! -s "${labweb_harbor_ca}" ]; then
-                  labweb_why="no Harbor CA at ${labweb_harbor_ca}"
-                else
-                  labweb_token=$(curl -s -m 15 --cacert "${labweb_harbor_ca}" "https://${labweb_harbor_host}/service/token?service=harbor-registry&scope=repository:${labweb_harbor_project}/${labweb_img_name}:pull" 2> /dev/null | jq -r '.token // empty' 2> /dev/null)
-                  labweb_code=$(curl -s -m 15 --cacert "${labweb_harbor_ca}" -o /dev/null -w '%{http_code}' ${labweb_token:+-H "Authorization: Bearer ${labweb_token}"} \
-                    -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json' \
-                    "https://${labweb_harbor_host}/v2/${labweb_harbor_project}/${labweb_img_name}/manifests/${labweb_img_tag}")
-                  if [ "${labweb_code}" == "200" ]; then
-                    labweb_image="${labweb_harbor_host}/${labweb_harbor_project}/${labweb_img_name}:${labweb_img_tag}"
-                    labweb_from_harbor="true"
-                  else
-                    labweb_why="${labweb_harbor_host}/${labweb_harbor_project}/${labweb_img_name}:${labweb_img_tag} is not there (HTTP ${labweb_code})"
-                  fi
-                fi
-                if [ "${labweb_from_harbor}" != "true" ]; then
-                  log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: WARNING: labweb for ${org_name}: image NOT from Harbor (${labweb_why}), the VKS nodes will pull ${labweb_upstream_image} from the Internet" "${log_file}" "${slack_webhook}" "${google_webhook}"
-                fi
-                # The VKS clusters enforce the restricted Pod Security level; the image runs as root on port ${labweb_port}: baseline for this namespace only
-                labweb_kc create namespace "${labweb_namespace}" --dry-run=client -o yaml | labweb_kc apply -f - > /dev/null 2>&1 \
-                  || { labweb_fail "cannot create the namespace ${labweb_namespace}"; break; }
-                labweb_kc label --overwrite ns "${labweb_namespace}" pod-security.kubernetes.io/enforce=baseline > /dev/null 2>&1 \
-                  || { labweb_fail "cannot label the namespace ${labweb_namespace}"; break; }
-                labweb_apply() {
-                  labweb_kc apply -f - <<LABWEB_EOF
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: labweb
-  namespace: ${labweb_namespace}
-  labels:
-    app: labweb
-spec:
-  replicas: ${labweb_replicas}
-  selector:
-    matchLabels:
-      app: labweb
-  template:
-    metadata:
-      labels:
-        app: labweb
-    spec:
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              app: labweb
-      containers:
-        - name: labweb
-          image: $1
-          imagePullPolicy: IfNotPresent
-          ports:
-            - containerPort: ${labweb_port}
-          readinessProbe:
-            httpGet:
-              path: ${labweb_health_path}
-              port: ${labweb_port}
-          livenessProbe:
-            httpGet:
-              path: ${labweb_health_path}
-              port: ${labweb_port}
-            initialDelaySeconds: 10
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: labweb
-  namespace: ${labweb_namespace}
-spec:
-  type: NodePort
-  selector:
-    app: labweb
-  ports:
-    - port: 80
-      targetPort: ${labweb_port}
-      nodePort: ${labweb_nodeport}
-LABWEB_EOF
-                }
-                labweb_apply "${labweb_image}" > /tmp/labweb-apply-${org_name}.log 2>&1 \
-                  || { labweb_fail "creating the Deployment/Service failed: $(tail -2 /tmp/labweb-apply-${org_name}.log | tr '\n' ' ')"; break; }
-                if ! labweb_kc -n "${labweb_namespace}" rollout status deployment/labweb --timeout=150s > /dev/null 2>&1; then
-                  if [ "${labweb_from_harbor}" == "true" ]; then
-                    log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: WARNING: labweb for ${org_name}: the pods did not become ready with the Harbor image ${labweb_image}, falling back to ${labweb_upstream_image}" "${log_file}" "${slack_webhook}" "${google_webhook}"
-                    labweb_apply "${labweb_upstream_image}" > /tmp/labweb-apply-${org_name}.log 2>&1 \
-                      || { labweb_fail "the fallback to ${labweb_upstream_image} failed: $(tail -2 /tmp/labweb-apply-${org_name}.log | tr '\n' ' ')"; break; }
-                    labweb_from_harbor="false"; labweb_image="${labweb_upstream_image}"
-                    labweb_kc -n "${labweb_namespace}" rollout status deployment/labweb --timeout=150s > /dev/null 2>&1 \
-                      || { labweb_fail "the pods are not ready with ${labweb_upstream_image} either"; break; }
-                  else
-                    labweb_fail "the pods are not ready after 150 seconds with ${labweb_image}"; break
-                  fi
-                fi
-                labweb_node_ips=$(labweb_kc get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{" "}{end}' 2> /dev/null)
-                log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: labweb for ${org_name}'s VKS cluster ${vks_name} is ready: ${labweb_replicas} replicas of ${labweb_image}, NodePort ${labweb_nodeport} on ${labweb_node_ips:-the nodes} (private VPC addresses)" "${log_file}" "" ""
-              done
-              rm -f "/tmp/labweb-apply-${org_name}.log"
-              unset -f labweb_fail labweb_kc labweb_apply
-            fi
+            # DISABLED (commented out 2026-12-17): labweb is no longer deployed in the VKS clusters; labweb-bootstrap.sh still builds it on the shared cluster.
+            # if [ "${labweb_enabled}" == "true" ]; then
+              # labweb_fail() {
+                # log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: ERROR: labweb for ${org_name}'s VKS cluster ${vks_name}: $1 - continuing without it" "${log_file}" "${slack_webhook}" "${google_webhook}"
+              # }
+              # labweb_kc() { kubectl --kubeconfig="${vks_kubeconfig}" "$@"; }
+              # for labweb_once in once; do
+                # labweb_img_base="$(basename "${labweb_image_file}" .tar.gz)"; labweb_img_base="$(basename "${labweb_img_base}" .tar)"
+                # labweb_img_name="${labweb_img_base%%_*}"; labweb_img_tag="${labweb_img_base#*_}"
+                # labweb_harbor_host="harbor.${avi_subdomain}.${domain}"
+                # labweb_harbor_ca="/home/ubuntu/harbor-ca.crt"
+                # labweb_image="${labweb_upstream_image}"
+                # labweb_from_harbor="false"
+                # labweb_why=""
+                # if [ "${labweb_img_name}" == "${labweb_img_base}" ]; then
+                  # labweb_why="labweb_image_file ${labweb_image_file} does not follow <name>_<tag>.tar"
+                # elif [ ! -s "${labweb_harbor_ca}" ]; then
+                  # labweb_why="no Harbor CA at ${labweb_harbor_ca}"
+                # else
+                  # labweb_token=$(curl -s -m 15 --cacert "${labweb_harbor_ca}" "https://${labweb_harbor_host}/service/token?service=harbor-registry&scope=repository:${labweb_harbor_project}/${labweb_img_name}:pull" 2> /dev/null | jq -r '.token // empty' 2> /dev/null)
+                  # labweb_code=$(curl -s -m 15 --cacert "${labweb_harbor_ca}" -o /dev/null -w '%{http_code}' ${labweb_token:+-H "Authorization: Bearer ${labweb_token}"} \
+                    # -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json' \
+                    # "https://${labweb_harbor_host}/v2/${labweb_harbor_project}/${labweb_img_name}/manifests/${labweb_img_tag}")
+                  # if [ "${labweb_code}" == "200" ]; then
+                    # labweb_image="${labweb_harbor_host}/${labweb_harbor_project}/${labweb_img_name}:${labweb_img_tag}"
+                    # labweb_from_harbor="true"
+                  # else
+                    # labweb_why="${labweb_harbor_host}/${labweb_harbor_project}/${labweb_img_name}:${labweb_img_tag} is not there (HTTP ${labweb_code})"
+                  # fi
+                # fi
+                # if [ "${labweb_from_harbor}" != "true" ]; then
+                  # log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: WARNING: labweb for ${org_name}: image NOT from Harbor (${labweb_why}), the VKS nodes will pull ${labweb_upstream_image} from the Internet" "${log_file}" "${slack_webhook}" "${google_webhook}"
+                # fi
+                # # The VKS clusters enforce the restricted Pod Security level; the image runs as root on port ${labweb_port}: baseline for this namespace only
+                # labweb_kc create namespace "${labweb_namespace}" --dry-run=client -o yaml | labweb_kc apply -f - > /dev/null 2>&1 \
+                  # || { labweb_fail "cannot create the namespace ${labweb_namespace}"; break; }
+                # labweb_kc label --overwrite ns "${labweb_namespace}" pod-security.kubernetes.io/enforce=baseline > /dev/null 2>&1 \
+                  # || { labweb_fail "cannot label the namespace ${labweb_namespace}"; break; }
+                # labweb_apply() {
+                  # labweb_kc apply -f - <<LABWEB_EOF
+# apiVersion: apps/v1
+# kind: Deployment
+# metadata:
+  # name: labweb
+  # namespace: ${labweb_namespace}
+  # labels:
+    # app: labweb
+# spec:
+  # replicas: ${labweb_replicas}
+  # selector:
+    # matchLabels:
+      # app: labweb
+  # template:
+    # metadata:
+      # labels:
+        # app: labweb
+    # spec:
+      # topologySpreadConstraints:
+        # - maxSkew: 1
+          # topologyKey: kubernetes.io/hostname
+          # whenUnsatisfiable: ScheduleAnyway
+          # labelSelector:
+            # matchLabels:
+              # app: labweb
+      # containers:
+        # - name: labweb
+          # image: $1
+          # imagePullPolicy: IfNotPresent
+          # ports:
+            # - containerPort: ${labweb_port}
+          # readinessProbe:
+            # httpGet:
+              # path: ${labweb_health_path}
+              # port: ${labweb_port}
+          # livenessProbe:
+            # httpGet:
+              # path: ${labweb_health_path}
+              # port: ${labweb_port}
+            # initialDelaySeconds: 10
+# ---
+# apiVersion: v1
+# kind: Service
+# metadata:
+  # name: labweb
+  # namespace: ${labweb_namespace}
+# spec:
+  # type: NodePort
+  # selector:
+    # app: labweb
+  # ports:
+    # - port: 80
+      # targetPort: ${labweb_port}
+      # nodePort: ${labweb_nodeport}
+# LABWEB_EOF
+                # }
+                # labweb_apply "${labweb_image}" > /tmp/labweb-apply-${org_name}.log 2>&1 \
+                  # || { labweb_fail "creating the Deployment/Service failed: $(tail -2 /tmp/labweb-apply-${org_name}.log | tr '\n' ' ')"; break; }
+                # if ! labweb_kc -n "${labweb_namespace}" rollout status deployment/labweb --timeout=150s > /dev/null 2>&1; then
+                  # if [ "${labweb_from_harbor}" == "true" ]; then
+                    # log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: WARNING: labweb for ${org_name}: the pods did not become ready with the Harbor image ${labweb_image}, falling back to ${labweb_upstream_image}" "${log_file}" "${slack_webhook}" "${google_webhook}"
+                    # labweb_apply "${labweb_upstream_image}" > /tmp/labweb-apply-${org_name}.log 2>&1 \
+                      # || { labweb_fail "the fallback to ${labweb_upstream_image} failed: $(tail -2 /tmp/labweb-apply-${org_name}.log | tr '\n' ' ')"; break; }
+                    # labweb_from_harbor="false"; labweb_image="${labweb_upstream_image}"
+                    # labweb_kc -n "${labweb_namespace}" rollout status deployment/labweb --timeout=150s > /dev/null 2>&1 \
+                      # || { labweb_fail "the pods are not ready with ${labweb_upstream_image} either"; break; }
+                  # else
+                    # labweb_fail "the pods are not ready after 150 seconds with ${labweb_image}"; break
+                  # fi
+                # fi
+                # labweb_node_ips=$(labweb_kc get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{" "}{end}' 2> /dev/null)
+                # log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: labweb for ${org_name}'s VKS cluster ${vks_name} is ready: ${labweb_replicas} replicas of ${labweb_image}, NodePort ${labweb_nodeport} on ${labweb_node_ips:-the nodes} (private VPC addresses)" "${log_file}" "" ""
+              # done
+              # rm -f "/tmp/labweb-apply-${org_name}.log"
+              # unset -f labweb_fail labweb_kc labweb_apply
+            # fi
 
             #
             # Hand this same admin kubeconfig to the org's own account
