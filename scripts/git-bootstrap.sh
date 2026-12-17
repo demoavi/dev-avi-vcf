@@ -290,6 +290,9 @@ fi
 # virtual service answers it), pool = the nodes' NodePort, VS on 80 (and 443 with TLS). Every object is created or updated, so a rerun
 # also puts a renewed certificate into Avi. Runs in a subshell: avi_login/avi_api exit the process on failure.
 avi_publish_git() (
+  # ip_avi is not in every variables.sh (the vApp one only has the plural ips_avi): derive it like avi-bootstrap.sh and the other phases
+  ip_avi="${ip_avi:-$(echo "${ips_avi}" | jq -r '.[0]')}"
+  [ -n "${ip_avi}" ] && [ "${ip_avi}" != "null" ] || { log_notify "ERROR: git-bootstrap: no Avi controller address (ip_avi / ips_avi)"; exit 100; }
   avi_login
   avi_find() { avi_api 2 2 GET "" "api/$1?name=$2"; found_uuid=$(echo "${response_body}" | jq -r '.results[0].uuid // empty'); }
   avi_upsert() { # endpoint name body -> object_url
