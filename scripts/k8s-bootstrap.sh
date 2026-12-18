@@ -1,10 +1,10 @@
 #!/bin/bash
 #
-# Optional vanilla Kubernetes cluster (kubeadm + Antrea + AKO with Gateway API) on an NSX segment of the nested
+# Optional vanilla Kubernetes cluster (kubeadm + Antrea + Gateway API CRDs; AKO is no longer installed, see below) on an NSX segment of the nested
 # vCenter: 1 control-plane node + k8s_worker_count workers, built from the Ubuntu cloud-image OVA that the gw-tools
 # Iso CR put on gw (/home/ubuntu/<k8s_ova_filename>). A shared platform for services that are not available as
-# Supervisor Services: Helm releases on this cluster, exposed through AKO (Gateway + HTTPRoute -> an Avi virtual
-# service, the hostname is registered in Avi's DNS virtual service automatically).
+# Supervisor Services: Helm releases on this cluster. (They used to be exposed through AKO, Gateway + HTTPRoute -> an Avi virtual
+# service; without an IPAM profile on the Avi cloud AKO cannot run, Gitea is published through the Avi API and labweb is a NodePort.)
 #
 # Kubernetes version: pick one AKO supports - AKO exits at start ("Unsupported kubernetes apiserver version
 # detected") outside the min/max range compiled into its release (AKO 2.2.1: 1.29-1.34), however new the cluster.
@@ -25,7 +25,7 @@
 #     no static routes to sync);
 #   - the upstream Gateway API CRDs (gateway.networking.k8s.io, k8s_gateway_api_version). AKO's chart does NOT ship
 #     them, yet with GatewayAPI on it renders a GatewayClass of that group, so they must exist first;
-#   - AKO (helm, k8s_ako_version) in its own namespace (k8s_ako_namespace, created by helm after the cluster is up),
+#   - [DISABLED 2026-12-18, see the AKO section further down] AKO (helm, k8s_ako_version) in its own namespace (k8s_ako_namespace, created by helm after the cluster is up),
 #     values built from this deployment's Avi controller/cloud/segments (the same values the nested-vsphere
 #     project's deploy_k8s.sh templated). The chart creates the GatewayClass avi-lb.
 #
@@ -39,7 +39,7 @@
 #     does not require a common name (the existing role, used by the org flows, is left untouched). The issuer is skipped, with a warning, when Vault is not running on gw.
 #
 # Idempotent: an existing VM, an initialised control plane, a joined node, an installed CNI/CRDs/AKO/platform piece
-# is left alone; a cluster whose nodes are all Ready, whose AKO pod is Ready and whose platform pieces are in place
+# is left alone; a cluster whose nodes are all Ready and whose platform pieces are in place
 # is not touched at all.
 # NON-FATAL: vcf_bootstrap.sh aborts the whole pipeline when a phase exits non-zero, and nothing later depends on
 # this cluster, so every failure here is logged (log_notify ERROR) and the script exits 0.
@@ -95,8 +95,10 @@ platform_ready() {
 #
 if [ -s "${kubeconfig}" ]; then
   ready_nodes=$(kc get nodes --no-headers 2>/dev/null | awk '$2 == "Ready"' | wc -l)
-  if [ "${ready_nodes}" -ge "${total_nodes}" ] && kc -n "${k8s_ako_namespace}" wait --for=condition=Ready pod/ako-0 --timeout=5s > /dev/null 2>&1 && platform_ready; then
-    log_notify "Kubernetes cluster ${k8s_cluster_name} already has ${ready_nodes} Ready nodes, a running AKO and its platform services, nothing to do (kubeconfig: ${kubeconfig})"
+  # AKO is not part of the build any more (see the AKO section below): the former test also required pod/ako-0 to be Ready
+  # if [ "${ready_nodes}" -ge "${total_nodes}" ] && kc -n "${k8s_ako_namespace}" wait --for=condition=Ready pod/ako-0 --timeout=5s > /dev/null 2>&1 && platform_ready; then
+  if [ "${ready_nodes}" -ge "${total_nodes}" ] && platform_ready; then
+    log_notify "Kubernetes cluster ${k8s_cluster_name} already has ${ready_nodes} Ready nodes and its platform services, nothing to do (kubeconfig: ${kubeconfig})"
     exit 0
   fi
 fi
@@ -446,41 +448,46 @@ ISSUER_EOF
 fi
 
 #
+# AKO on the shared cluster: DISABLED (commented out 2026-12-18). The Avi cloud has no IPAM profile any more (see avi-bootstrap.sh), so AKO refuses to
+# start ("Cloud does not have a ipam_provider_ref configured": CrashLoopBackOff, 816 restarts in 33 h on the sddc lab), and nothing on this cluster uses it
+# any more: Gitea is published through the Avi API (git-bootstrap.sh), labweb is a plain NodePort. A rerun of this phase would also have failed on the
+# ako-0 wait below. To switch it back on: uncomment this block, the ako-0 condition of the "already built" test and the AKO text of the last log line.
+#
 # AKO. Avi side from this deployment: the NSX cloud's name (looked up), controller address, API version, SE group,
 # the tier-1 of the segment and the VIP network. serviceType NodePortLocal + disableStaticRouteSync go with Antrea.
 # Values as a JSON file (helm reads JSON): no templating of the password. avi_login/avi_api exit the script on
 # error, hence the subshell.
 #
-ip_avi=$(echo "${ips_avi}" | jq -r '.[0]')
-cloud_name=$( (avi_login; avi_api 2 2 GET "" api/cloud; echo "${response_body}") 2> /dev/null | jq -r '[.results[]? | select(.vtype == "CLOUD_NSXT") | .name][0] // empty' 2> /dev/null)
-[ -n "${cloud_name}" ] || k8s_fail "unable to find the NSX cloud on the Avi controller ${ip_avi}"
-ako_values_file="${k8s_dir}/ako-values.json"
-( umask 077
-  jq -n --arg cluster "${k8s_cluster_name}" --arg t1 "/infra/tier-1s/${segment_tier1}" --arg vipnet "${vip_segment}" \
-        --arg seg "${k8s_ako_se_group}" --arg ver "${avi_version}" --arg cloud "${cloud_name}" --arg ctrl "${ip_avi}" \
-        --arg shard "${k8s_ako_shard_vs_size}" --arg pw "${generic_password}" \
-    '{featureGates: {GatewayAPI: true, EnablePrometheus: false},
-      replicaCount: 1,
-      image: {repository: "projects.packages.broadcom.com/ako/ako", pullPolicy: "IfNotPresent"},
-      GatewayAPI: {image: {repository: "projects.packages.broadcom.com/ako/ako-gateway-api", pullPolicy: "IfNotPresent"}},
-      AKOSettings: {primaryInstance: true, logLevel: "WARN", clusterName: $cluster, cniPlugin: "antrea", disableStaticRouteSync: true,
-                    enableEVH: true, layer7Only: false, vpcMode: false},
-      NetworkSettings: {nsxtT1LR: $t1, vipNetworkList: [{networkName: $vipnet}]},
-      L7Settings: {defaultIngController: "true", serviceType: "NodePortLocal", shardVSSize: $shard},
-      ControllerSettings: {serviceEngineGroupName: $seg, controllerVersion: $ver, cloudName: $cloud, controllerHost: $ctrl, tenantName: "admin", vrfName: ""},
-      avicredentials: {username: "admin", password: $pw},
-      "ako-crd-operator": {enabled: true, controllerManager: {container: {image: {repository: "projects.packages.broadcom.com/ako/ako-crd-operator"}}}}}' > "${ako_values_file}" )
-if ! helm_k status ako -n "${k8s_ako_namespace}" > /dev/null 2>&1; then
-  log_notify "Installing AKO ${k8s_ako_version} in ${k8s_ako_namespace} (cloud ${cloud_name}, controller ${ip_avi}, VIP network ${vip_segment}, NodePortLocal)"
-  helm_k install ako "${k8s_ako_helm_url}" --version "${k8s_ako_version}" -f "${ako_values_file}" \
-    --namespace "${k8s_ako_namespace}" --create-namespace --wait --timeout 10m > "${k8s_dir}/ako-install.log" 2>&1 \
-    || { rm -f "${ako_values_file}"; k8s_fail "helm install of AKO ${k8s_ako_version} failed (log: ${k8s_dir}/ako-install.log)"; }
-fi
-rm -f "${ako_values_file}"
-# helm --wait does not notice a crash-looping AKO (the statefulset has two containers): check the pod itself
-if ! kc -n "${k8s_ako_namespace}" wait --for=condition=Ready pod/ako-0 --timeout=300s > /dev/null 2>&1; then
-  ako_last_error=$(kc -n "${k8s_ako_namespace}" logs ako-0 -c ako --tail=30 2>&1 | grep -i "fatal\|error" | tail -1 | cut -c1-300)
-  k8s_fail "AKO ${k8s_ako_version} is installed but pod ako-0 is not Ready (${ako_last_error:-no error in its log}; kubectl --kubeconfig ${kubeconfig} -n ${k8s_ako_namespace} logs ako-0)"
-fi
+# ip_avi=$(echo "${ips_avi}" | jq -r '.[0]')
+# cloud_name=$( (avi_login; avi_api 2 2 GET "" api/cloud; echo "${response_body}") 2> /dev/null | jq -r '[.results[]? | select(.vtype == "CLOUD_NSXT") | .name][0] // empty' 2> /dev/null)
+# [ -n "${cloud_name}" ] || k8s_fail "unable to find the NSX cloud on the Avi controller ${ip_avi}"
+# ako_values_file="${k8s_dir}/ako-values.json"
+# ( umask 077
+#   jq -n --arg cluster "${k8s_cluster_name}" --arg t1 "/infra/tier-1s/${segment_tier1}" --arg vipnet "${vip_segment}" \
+#         --arg seg "${k8s_ako_se_group}" --arg ver "${avi_version}" --arg cloud "${cloud_name}" --arg ctrl "${ip_avi}" \
+#         --arg shard "${k8s_ako_shard_vs_size}" --arg pw "${generic_password}" \
+#     '{featureGates: {GatewayAPI: true, EnablePrometheus: false},
+#       replicaCount: 1,
+#       image: {repository: "projects.packages.broadcom.com/ako/ako", pullPolicy: "IfNotPresent"},
+#       GatewayAPI: {image: {repository: "projects.packages.broadcom.com/ako/ako-gateway-api", pullPolicy: "IfNotPresent"}},
+#       AKOSettings: {primaryInstance: true, logLevel: "WARN", clusterName: $cluster, cniPlugin: "antrea", disableStaticRouteSync: true,
+#                     enableEVH: true, layer7Only: false, vpcMode: false},
+#       NetworkSettings: {nsxtT1LR: $t1, vipNetworkList: [{networkName: $vipnet}]},
+#       L7Settings: {defaultIngController: "true", serviceType: "NodePortLocal", shardVSSize: $shard},
+#       ControllerSettings: {serviceEngineGroupName: $seg, controllerVersion: $ver, cloudName: $cloud, controllerHost: $ctrl, tenantName: "admin", vrfName: ""},
+#       avicredentials: {username: "admin", password: $pw},
+#       "ako-crd-operator": {enabled: true, controllerManager: {container: {image: {repository: "projects.packages.broadcom.com/ako/ako-crd-operator"}}}}}' > "${ako_values_file}" )
+# if ! helm_k status ako -n "${k8s_ako_namespace}" > /dev/null 2>&1; then
+#   log_notify "Installing AKO ${k8s_ako_version} in ${k8s_ako_namespace} (cloud ${cloud_name}, controller ${ip_avi}, VIP network ${vip_segment}, NodePortLocal)"
+#   helm_k install ako "${k8s_ako_helm_url}" --version "${k8s_ako_version}" -f "${ako_values_file}" \
+#     --namespace "${k8s_ako_namespace}" --create-namespace --wait --timeout 10m > "${k8s_dir}/ako-install.log" 2>&1 \
+#     || { rm -f "${ako_values_file}"; k8s_fail "helm install of AKO ${k8s_ako_version} failed (log: ${k8s_dir}/ako-install.log)"; }
+# fi
+# rm -f "${ako_values_file}"
+# # helm --wait does not notice a crash-looping AKO (the statefulset has two containers): check the pod itself
+# if ! kc -n "${k8s_ako_namespace}" wait --for=condition=Ready pod/ako-0 --timeout=300s > /dev/null 2>&1; then
+#   ako_last_error=$(kc -n "${k8s_ako_namespace}" logs ako-0 -c ako --tail=30 2>&1 | grep -i "fatal\|error" | tail -1 | cut -c1-300)
+#   k8s_fail "AKO ${k8s_ako_version} is installed but pod ako-0 is not Ready (${ako_last_error:-no error in its log}; kubectl --kubeconfig ${kubeconfig} -n ${k8s_ako_namespace} logs ako-0)"
+# fi
 
-log_notify "Kubernetes ${k8s_version} cluster ${k8s_cluster_name} ready: ${ready_nodes} nodes ($(for vm_name in ${node_names}; do printf '%s=%s ' "${vm_name}" "${node_ips[${vm_name}]}"; done)), CNI Antrea ${k8s_antrea_version} (NodePortLocal), Gateway API ${k8s_gateway_api_version}, AKO ${k8s_ako_version} (GatewayClass avi-lb), local-path StorageClass, cert-manager ${k8s_cert_manager_version}$([ "${vault_available}" = "true" ] && echo " + ClusterIssuer ${k8s_cluster_issuer}"), kubeconfig ${kubeconfig}"
+log_notify "Kubernetes ${k8s_version} cluster ${k8s_cluster_name} ready: ${ready_nodes} nodes ($(for vm_name in ${node_names}; do printf '%s=%s ' "${vm_name}" "${node_ips[${vm_name}]}"; done)), CNI Antrea ${k8s_antrea_version} (NodePortLocal), Gateway API ${k8s_gateway_api_version}, local-path StorageClass, cert-manager ${k8s_cert_manager_version}$([ "${vault_available}" = "true" ] && echo " + ClusterIssuer ${k8s_cluster_issuer}"), kubeconfig ${kubeconfig}"

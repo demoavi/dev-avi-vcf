@@ -142,16 +142,26 @@ waits for them, creates the edge cluster, then the Tier-0 (with its edge cluster
 
 ### 10. `avi-bootstrap.sh`
 Deploys the Avi controller through SDDC Manager (bundle pinned by `spec.sddc.avi.version`) then configures it: NSX
-cloud integration, service engine group(s), IPAM (VIP network and pool), the **DNS profile** (domains for the base
+cloud integration, service engine group(s), the **DNS profile** `dns-avi` (domains for the base
 subdomain plus three per org: `<org>.<domain>`, `<org>-vks.<domain>`, `<org>-gitops.<domain>`), the DNS virtual
-service, license/JWT, the traffic-generator helper, system WAF policies (`clone_waf_policy`, including
+service on a **static VIP**, license/JWT, the traffic-generator helper, system WAF policies (`clone_waf_policy`, including
 `System-WAF-Policy-Enforcement-Php2shell` with the pre-CRS rules from Broadcom KB 460068), and the Avi upgrade.
-Rerun behaviour: the DNS and IPAM profiles are created only when missing, and the Avi cloud-services (Pulse) step skips the
+
+**No IPAM profile (since 2026-12-16).** The NSX cloud has **no** `ipam_provider_ref`, only `dns_provider_ref` (`dns-avi`, added by a PATCH of the cloud), and no `ipam-avi` object is
+created: a product bug with the IPAM profile was the reason, and every VIP this repo needs is static. The old IPAM steps (the wait for the VIP network to be discovered, the `ipam-avi` create/correct logic and the
+`STATIC_IPS_FOR_VIP` range on `seg-vip-1`) are still in the script as comments. What that means:
+- **DNS virtual service:** `dns-VsVip` is created with `auto_allocate_ip: false` and a fixed address, the **first address of the VIP pool** (`avi_ipam_vip.pool` of the NSX segment plan, `.11` on the lab) - the address
+  the gw's bind delegation (`avi-dns-vs`) points at - and `dns-vs` is added to `api/systemconfiguration` (`dns_virtualservice_refs`). The pool itself is no longer applied in Avi; it is only the source of this address
+  (and of the Git VIP, the second address, see `git-bootstrap.sh`). Explicit `dns_vip` / `git_vip` CR fields would be cleaner and are a known nice-to-have, not done.
+- **Other VIPs:** the Supervisor Services (Harbor), the VKS clusters' control planes and the ArgoCD Gateways of the org VKS clusters take their addresses from the NSX-created VPC networks, not from Avi, so they never needed the profile.
+  Gitea does not use AKO any more: `git-bootstrap.sh` creates its virtual service through the Avi API on the static Git VIP. The shared k8s cluster does not run AKO either (`k8s-bootstrap.sh`): AKO refuses to start on a cloud without an IPAM profile.
+- **Harbor's DNS name** is a static DNS record added to `dns-vs` by `supervisor-bootstrap.sh`, so it is lost if `dns-vs` is recreated afterwards.
+Rerun behaviour: the DNS profile is created only when missing (there is no IPAM profile), and the Avi cloud-services (Pulse) step skips the
 registration when the controller is already `ALBSERVICES_REGISTERED` and the pool subscription when a license refresh is already
 recorded. A subscription that fails (`Error(018011): not enough service units in pool`) aborts the phase by default; with the
 environment variable `avi_license_soft_fail=true` it logs a warning and continues unlicensed (subscribe later with
-`POST api/licensing/v1/cloud/subscribe {pool_id}`). The sections after the license step (availability zones, service engine
-groups, `dns-VsVip`/`dns-vs`) are not re-runnable once they have completed.
+`POST api/licensing/v1/cloud/subscribe {pool_id}`). After the license step the availability zones, the service engine groups, `dns-VsVip` and `dns-vs` are looked up by name
+first and only created when missing; a DNS virtual service that is not up is retried (and toggled disabled/enabled up to 3 times to start a new Service Engine deployment, which fixed a first-SE failure seen on the nested lab) for up to 25 minutes before the phase fails.
 
 **Service engine sizing:** the NSX cloud's `Default-Group` is patched with 4 vCPU, 4096 MiB memory and 15 GB disk per SE (fixed in the script), `mem_reserve: false` and `cpu_reserve: false`; every extra group
 of `spec.sddc.avi.service_engine_groups` takes its sizing from the CR and is created with `mem_reserve: false` (fixed in the script, not a CR field).
@@ -176,8 +186,9 @@ Harbor users and the Harbor bookmark), and renders the Supervisor auth helper sc
 
 ### 13. `k8s-bootstrap.sh` (optional, soft-fail)
 `spec.sddc.k8s.enabled`: one control-plane + N worker VMs from the Ubuntu cloud-image OVA (govc, static IPs,
-cloud-init), kubeadm, Antrea (NodePortLocal), Gateway API CRDs, AKO (Avi), local-path-provisioner, cert-manager and a
+cloud-init), kubeadm, Antrea (NodePortLocal), Gateway API CRDs, local-path-provisioner, cert-manager and a
 ClusterIssuer backed by the gw's Vault PKI (AppRole). Shared platform for Helm releases.
+**AKO is no longer installed here** (the install is commented out in the script, 2026-12-18): with no IPAM profile on the Avi cloud AKO refuses to start (`Cloud does not have a ipam_provider_ref configured`, it crash-looped 816 times in 33 h on the sddc lab), nothing on the cluster uses it (Gitea goes through the Avi API, labweb is a NodePort), and a rerun of the phase would have failed on the wait for `ako-0`. The `k8s.ako_*` variables are still rendered but unused. A cluster built earlier keeps its AKO until `helm uninstall ako -n avi-system` is run by hand.
 
 ### 13b. `labweb-bootstrap.sh` (optional, soft-fail)
 `spec.sddc.k8s.labweb.enabled` (needs `sddc.k8s.enabled`; the other settings are in `variables.json`, block `labweb`): a demo web application on the shared k8s cluster. Namespace
