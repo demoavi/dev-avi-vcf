@@ -201,6 +201,8 @@ metadata:
   namespace: ${git_namespace}
 spec:
   secretName: ${git_tls_secret}
+  duration: ${git_cert_duration:-8760h}
+  renewBefore: ${git_cert_renew_before:-720h}
   dnsNames:
     - ${git_fqdn}
   issuerRef:
@@ -314,7 +316,7 @@ avi_publish_git() (
     cert_url="${object_url}"
   fi
   avi_upsert vsvip git-vsvip "$(jq -n --arg c "${cloud_url}" --arg f "${git_fqdn}" --arg ip "${git_vip}" --arg vrf "${vrf}" \
-    '{name: "git-vsvip", cloud_ref: $c, vrf_context_ref: $vrf, dns_info: [{fqdn: $f, ttl: 30, type: "DNS_RECORD_A"}], vip: [{auto_allocate_ip: false, ip_address: {addr: $ip, type: "V4"}}]}')"
+    '{name: "git-vsvip", cloud_ref: $c, vrf_context_ref: $vrf, dns_info: [{fqdn: $f, ttl: 30, type: "DNS_RECORD_A"}], vip: [{vip_id: "0", auto_allocate_ip: false, ip_address: {addr: $ip, type: "V4"}}]}')"
   vsvip_url="${object_url}"
   servers=$(kc get nodes -o json | jq -c '[.items[].status.addresses[] | select(.type == "InternalIP") | {ip: {addr: .address, type: "V4"}}]')
   avi_upsert pool git-pool "$(jq -n --arg c "${cloud_url}" --arg vrf "${vrf}" --argjson s "${servers}" --argjson port "${git_nodeport}" \

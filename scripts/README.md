@@ -194,7 +194,7 @@ the manifests again (a rollout only when something changed) and checks that ever
 `spec.sddc.k8s.git.enabled`: Gitea (Helm, from the gw-tools ISO; image from Harbor) on the shared cluster, exposed **without AKO and without an IPAM profile**
 at `git.<avi subdomain>.<domain>`: a NodePort Service, a cert-manager Certificate, and an Avi virtual service created through the Avi API (`git-vsvip` on a static
 VIP - `git_vip`, default the second address of the VIP pool -, `git-pool` = the nodes' NodePort, `git-vs` on 80/443 with the certificate imported from the Secret; the
-VsVip's DNS name is answered by Avi's DNS virtual service). A rerun updates the Avi objects, including a renewed certificate (a renewal is not pushed by itself). AKO's Gateway
+VsVip's DNS name is answered by Avi's DNS virtual service). A rerun updates the Avi objects, including a renewed certificate (a renewal is not pushed by itself). The Certificate asks for one year (`git.cert_duration` 8760h, renewed 720h before the end): it needs the k8s Vault PKI role's own `max_ttl` (`k8s.vault_pki_role_max_ttl`, 9000h; the org flows' `pki_intermediate_role` keeps 1440h, so there a request is cut to 60 days). The role is only written when the ClusterIssuer does not exist yet, so an existing lab needs the role updated by hand. AKO's Gateway
 `addresses` field was tried first: it is only a preferred IP and still needs the IPAM profile. Creates one private Gitea user
 and one private repo per org, then verifies one org cannot see another's repo.
 

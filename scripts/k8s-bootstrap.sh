@@ -33,7 +33,8 @@
 #     local node storage), cert-manager (Gateway API support on: a Gateway annotated cert-manager.io/cluster-issuer
 #     gets its TLS Secret issued and renewed) and a ClusterIssuer backed by the gw's Vault PKI (pki_int), logging in
 #     with an AppRole (policy: sign with one dedicated PKI role only; no token that would expire and silently stop the
-#     renewals). The dedicated role (k8s_vault_pki_role) copies the existing one's settings except require_cn=false:
+#     renewals). The dedicated role (k8s_vault_pki_role) copies the existing one's settings except require_cn=false and its own
+#     max_ttl (k8s_vault_pki_role_max_ttl, 9000h: a certificate of one year, e.g. Gitea's, is not cut to the 60 days of the org flows' role):
 #     cert-manager's Gateway shim asks for certificates with DNS names only, and Vault refuses those unless the role
 #     does not require a common name (the existing role, used by the org flows, is left untouched). The issuer is skipped, with a warning, when Vault is not running on gw.
 #
@@ -406,7 +407,7 @@ elif ! kc get clusterissuer "${k8s_cluster_issuer}" > /dev/null 2>&1 || ! kc -n 
     vault auth list -tls-skip-verify -format=json | jq -e 'has("approle/")' > /dev/null || vault auth enable -tls-skip-verify approle > /dev/null
     vault write -tls-skip-verify "${vault_pki_intermediate_name}/roles/${k8s_vault_pki_role}" \
       issuer_ref="$(vault read -tls-skip-verify -field=default ${vault_pki_intermediate_name}/config/issuers)" \
-      allowed_domains="${domain}" allow_subdomains=true max_ttl="${vault_pki_intermediate_role_max_ttl}" require_cn=false > /dev/null
+      allowed_domains="${domain}" allow_subdomains=true max_ttl="${k8s_vault_pki_role_max_ttl:-9000h}" require_cn=false > /dev/null
     vault policy write -tls-skip-verify "${k8s_vault_policy}" - > /dev/null <<POLICY_EOF
 path "${vault_pki_intermediate_name}/sign/${k8s_vault_pki_role}" {
   capabilities = ["create", "update"]
