@@ -741,3 +741,70 @@ org_se_egress_snat() {
   unset -f _nsxp
   return ${rc}
 }
+
+# Reverse of org_se_egress_snat, for an org that is being deleted: in every VPC of the NSX project (id = the org's UUID) delete the user SNAT
+# rule se-services-snat FIRST (it refers to the address), then the allocation of the same name (the address goes back to the ip_space), and wait
+# until both are gone. Nothing there (or no project / VPC any more) is not an error. Not gated by k8s_enabled / se_egress_nat: whatever exists is
+# released. Soft-fail: a WARNING (log_notify) and return 1, so the caller can go on. dry_run=true (vcfa_org.sh) only says what would be done.
+# Used by vcfa_org.sh delete, right before the regional networking (= the NSX project) is deleted.
+# vcfa_tenant_cleaning.sh does not call it: the VPC stays, so the rule and the address stay too.
+org_se_egress_snat_release() {
+  local org=$1 project=$2 nsx="https://${ip_nsx_vip}/policy/api/v1" vpc_id vpc_ids n rc=0 gone
+  local base="${nsx}/orgs/default/projects/${project}/vpcs"
+  _nsxr() { # method path -> body in _nsxr_body, status in _nsxr_code
+    local out
+    out=$(curl -sk -m 30 -K <(printf 'user = "admin:%s"\n' "${generic_password}") -X "$1" -H 'Content-Type: application/json' -w '\n%{http_code}' "${base}${2}")
+    _nsxr_code=$(tail -n1 <<< "${out}"); _nsxr_body=$(sed '$ d' <<< "${out}")
+  }
+  _nsxr GET ""
+  if [[ ${_nsxr_code} == 404 ]]; then unset -f _nsxr; return 0; fi
+  if [[ ${_nsxr_code} != 2* ]]; then
+    log_notify "WARNING: SE egress NAT release for ${org}: listing the VPCs of the NSX project ${project} failed (HTTP ${_nsxr_code})"
+    unset -f _nsxr; return 1
+  fi
+  vpc_ids=$(echo "${_nsxr_body}" | jq -r '.results[]?.id' 2>/dev/null)
+  for vpc_id in ${vpc_ids}; do
+    # 1. the SNAT rule
+    _nsxr GET "/${vpc_id}/nat/USER/nat-rules/se-services-snat"
+    if [[ ${_nsxr_code} == 2* ]]; then
+      if [ "${dry_run:-false}" == "true" ]; then
+        log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: [dry-run] would: delete the SNAT rule se-services-snat of ${org} (VPC ${vpc_id})" "${log_file}" "" ""
+      else
+        _nsxr DELETE "/${vpc_id}/nat/USER/nat-rules/se-services-snat"
+        if [[ ${_nsxr_code} != 2* ]]; then
+          log_notify "WARNING: SE egress NAT release for ${org}: deleting the SNAT rule in VPC ${vpc_id} failed (HTTP ${_nsxr_code}: $(echo "${_nsxr_body}" | jq -r '.error_message // empty' 2>/dev/null | cut -c1-200))"
+          rc=1; continue   # the allocation stays: the rule still uses it
+        fi
+        log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: SE egress NAT for ${org} (VPC ${vpc_id}): SNAT rule se-services-snat deleted" "${log_file}" "" ""
+      fi
+    fi
+    # 2. the external address
+    _nsxr GET "/${vpc_id}/ip-address-allocations/se-services-snat"
+    if [[ ${_nsxr_code} == 2* ]]; then
+      if [ "${dry_run:-false}" == "true" ]; then
+        log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: [dry-run] would: release the address $(echo "${_nsxr_body}" | jq -r '.allocation_ips // "?"') (allocation se-services-snat of ${org}, VPC ${vpc_id})" "${log_file}" "" ""
+        continue
+      fi
+      local released_ip; released_ip=$(echo "${_nsxr_body}" | jq -r '.allocation_ips // "?"')
+      _nsxr DELETE "/${vpc_id}/ip-address-allocations/se-services-snat"
+      if [[ ${_nsxr_code} != 2* ]]; then
+        log_notify "WARNING: SE egress NAT release for ${org}: releasing the address in VPC ${vpc_id} failed (HTTP ${_nsxr_code}: $(echo "${_nsxr_body}" | jq -r '.error_message // empty' 2>/dev/null | cut -c1-200))"
+        rc=1; continue
+      fi
+      gone=false
+      for n in $(seq 1 10); do
+        _nsxr GET "/${vpc_id}/ip-address-allocations/se-services-snat"
+        [[ ${_nsxr_code} == 404 ]] && { gone=true; break; }
+        sleep 3
+      done
+      if [ "${gone}" == "true" ]; then
+        log_message "$(date "+%Y-%m-%d,%H:%M:%S"), nested-${basename_sddc}: SE egress NAT for ${org} (VPC ${vpc_id}): address ${released_ip} released" "${log_file}" "" ""
+      else
+        log_notify "WARNING: SE egress NAT release for ${org}: the allocation se-services-snat of VPC ${vpc_id} is still there 30 seconds after the delete"
+        rc=1
+      fi
+    fi
+  done
+  unset -f _nsxr
+  return ${rc}
+}

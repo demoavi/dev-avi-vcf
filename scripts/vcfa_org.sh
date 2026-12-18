@@ -757,6 +757,9 @@ del_vcfa_org() { # regional networking (Avi setting, NSX project), vDC, org user
     # refused ("Service Engine Group(s) assigned"); VCF-A then also releases the org's Avi tenant
     do_it "switch off the Avi setting of the regional networking ${id}" vcfa_api PUT "cloudapi/v1/regionalNetworkingSettings/${id}/aviSetting" '{"active":false}' 2 5 || warn "switching off the Avi setting failed (${response_code}): ${response_body}"
     [ "${dry_run}" == "true" ] || sleep 10
+    # the SE egress NAT of the org's VPC (functions.sh org_se_egress_snat): the SNAT rule first, then the external address, before the NSX project goes with
+    # the regional networking. Soft-fail (a WARNING): a leftover is not a reason to keep the org.
+    org_se_egress_snat_release "${org}" "${org_uuid}" || warn "the SE egress NAT of ${org} could not be released completely (see the WARNING above)"
     do_it "DELETE regionalNetworkingSettings ${id}" vcfa_api DELETE "cloudapi/v1/regionalNetworkingSettings/${id}" "" 3 10 || { warn "deleting the regional networking failed (${response_code}): ${response_body}"; return 1; }
     rns_gone() { vcfa_api GET "cloudapi/v1/regionalNetworkingSettings?filter=orgRef.name==${org}" ""; [ -z "$(echo ${response_body} | jq -r --arg o "${org}" '.values[]? | select(.orgRef.name == $o) | .id')" ]; }
     wait_until "regional networking of ${org} gone" 900 rns_gone || return 1
