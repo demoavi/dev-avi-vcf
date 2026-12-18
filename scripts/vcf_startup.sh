@@ -415,19 +415,26 @@ phase_vcfa_wait() {
 # Available and every machine holding a node (the same test as vks_check in vcfa_org.sh). Prints one line; returns 1 when one is not ready; vks_bad_orgs lists them.
 vks_bad_orgs=""
 vks_cluster_state() {
-  local cl ma o n bad out="" rc=0; vks_bad_orgs=""
+  local cl ma o n bad out="" rc=0 tmp; vks_bad_orgs=""
   bash /home/ubuntu/supervisor/auth_supervisor_custer.sh > /dev/null 2>&1
   cl=$(kubectl --context sup-admin-01 --request-timeout=30s get clusters.cluster.x-k8s.io -A -o json 2> /dev/null) || { echo "the Supervisor API does not answer"; return 1; }
   ma=$(kubectl --context sup-admin-01 --request-timeout=30s get machines.cluster.x-k8s.io -A -o json 2> /dev/null) || { echo "the Supervisor API does not answer"; return 1; }
+  # the JSON goes to jq through files: --argjson with 6 clusters and 12 machines is over the limit of ONE argument (128 KiB, "Argument list too long"),
+  # jq failed, bad stayed empty and the check passed without checking anything (ninja copy, 2026-12-18)
+  tmp=$(mktemp -d); printf '%s' "${cl}" > "${tmp}/cl.json"; printf '%s' "${ma}" > "${tmp}/ma.json"
   for o in $(echo "${vcf_a_organizations}" | jq -r '.[].name'); do
     [ -e "/home/${o}/.delete" ] && continue
-    n=$(echo "${cl}" | jq --arg p "^${o}-ns-" '[.items[] | select(.metadata.namespace | test($p))] | length')
-    [ "${n:-0}" -gt 0 ] || continue
-    bad=$(jq -nr --argjson cl "${cl}" --argjson ma "${ma}" --arg p "^${o}-ns-" '
-      [ $cl.items[] | select(.metadata.namespace | test($p)) | select(([.status.conditions[]? | select(.type == "Available") | .status] | first) != "True") | "cluster " + .metadata.name + " not Available" ]
-      + [ $ma.items[] | select(.metadata.namespace | test($p)) | select(.status.nodeRef == null) | "machine " + .metadata.name + " has no node" ] | join(", ")')
+    n=$(jq --arg p "^${o}-ns-" '[.items[] | select(.metadata.namespace | test($p))] | length' "${tmp}/cl.json" 2> /dev/null) || n=""
+    if [ -z "${n}" ]; then out="${out}${o}: the check failed (jq); "; vks_bad_orgs="${vks_bad_orgs} ${o}"; rc=1; continue; fi
+    [ "${n}" -gt 0 ] || continue
+    if ! bad=$(jq -nr --slurpfile cl "${tmp}/cl.json" --slurpfile ma "${tmp}/ma.json" --arg p "^${o}-ns-" '
+      [ $cl[0].items[] | select(.metadata.namespace | test($p)) | select(([.status.conditions[]? | select(.type == "Available") | .status] | first) != "True") | "cluster " + .metadata.name + " not Available" ]
+      + [ $ma[0].items[] | select(.metadata.namespace | test($p)) | select(.status.nodeRef == null) | "machine " + .metadata.name + " has no node" ] | join(", ")' 2>&1); then
+      out="${out}${o}: the check failed (jq: ${bad}); "; vks_bad_orgs="${vks_bad_orgs} ${o}"; rc=1; continue
+    fi
     if [ -z "${bad}" ]; then out="${out}${o} ok; "; else out="${out}${o}: ${bad}; "; vks_bad_orgs="${vks_bad_orgs} ${o}"; rc=1; fi
   done
+  rm -rf "${tmp}"
   echo "${out:-no VKS cluster found}"; return "${rc}"
 }
 
