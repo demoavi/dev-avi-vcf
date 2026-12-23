@@ -66,7 +66,7 @@ vcd_vm_state() {   # POWERED_ON | POWERED_OFF | ... | missing
 }
 vcd_vm_power_action() {   # <vm name> <powerOn|powerOff|shutdown|reset>: prints the HTTP code of the action
   local h; h=$(vcd_find_vm_href "$1"); [ -n "${h}" ] || { echo 000; return 1; }
-  curl -sk -o /dev/null -w '%{http_code}' -X POST "${h}/power/action/$2" -H "Authorization: Bearer ${vcd_auth_token}" -H "Accept: application/*+xml;version=${vcd_api_version}"
+  curl -sk -o /tmp/vcd_power_action_last.body -w '%{http_code}' -X POST "${h}/power/action/$2" -H "Authorization: Bearer ${vcd_auth_token}" -H "Accept: application/*+xml;version=${vcd_api_version}"   # the body of the answer stays in /tmp/vcd_power_action_last.body (the reason of a refusal)
 }
 vcd_vm_boot_iso_inserted() {   # the CD/DVD drive holds a boot ISO: the operator's last step before it powers a host on, so "the host is complete"
   local h xml; h=$(vcd_find_vm_href "$1"); [ -n "${h}" ] || return 1
@@ -77,15 +77,21 @@ esx_host_ready_to_start() {   # <name>: complete (VM exists with its boot ISO in
   vcd_vm_boot_iso_inserted "$1" && curl -sf -m 5 -o /dev/null "$(esx_kickstart_url "$1")"
 }
 esx_power_on_when_ready() {   # every host, in order: wait until it is ready, then power it on; a host that is already on is left alone
-  local esxi name state t0 last
+  local esxi name state t0 last code
   for esxi in $(seq 1 $(echo ${ips_esxi} | jq -c -r '. | length')); do
     name="$(esxi_host_name ${esxi})"; t0=$(date +%s); last=${t0}
     while true; do
       state=$(vcd_vm_state "${name}")
       [ "${state}" == "POWERED_ON" ] && { echo "esx start: ${name} is already on"; break; }
       if [ "${state}" == "POWERED_OFF" ] && esx_host_ready_to_start "${name}"; then
-        echo "esx start: ${name}: boot ISO inserted and $(esx_kickstart_url "${name}") answers: powering it on (HTTP $(vcd_vm_power_action "${name}" powerOn))"
-        break
+        # Only a 2xx answer ends the wait for this host. VCD refuses a power-on with HTTP 400 while the operator is still working on the vApp (busy entity: 12-org vApp 2026-12-23, esx01 to
+        # esx08 refused at once while the operator was still building esx09, only esx09 started): log the reason and try again after 15 s, until the 100 minutes of the host are over.
+        code=$(vcd_vm_power_action "${name}" powerOn)
+        if [[ "${code}" =~ ^2 ]]; then
+          echo "esx start: ${name}: boot ISO inserted and $(esx_kickstart_url "${name}") answers: powering it on (HTTP ${code})"
+          break
+        fi
+        echo "esx start: ${name}: the power-on was refused (HTTP ${code}: $(tr -d '\n' < /tmp/vcd_power_action_last.body 2> /dev/null | grep -oE 'message="[^"]*"' | head -1)), trying again in 15 s"
       fi
       if [ $(( $(date +%s) - t0 )) -ge 6000 ]; then echo "ERROR: esx start: ${name} not ready after 100 minutes (state ${state})"; echo "${name}" >> /tmp/esx_start_failed; break; fi
       if [ $(( $(date +%s) - last )) -ge 300 ]; then echo "esx start: still waiting for ${name} (state ${state}; boot ISO inserted: $(vcd_vm_boot_iso_inserted "${name}" && echo yes || echo no); kickstart: $(curl -s -m 5 -o /dev/null -w '%{http_code}' "$(esx_kickstart_url "${name}")"))"; last=$(date +%s); fi
